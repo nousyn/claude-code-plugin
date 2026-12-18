@@ -8,6 +8,8 @@ import { makeSandbox, root } from './helpers.mjs';
 
 const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
 
+const cli = fs.readFileSync(path.join(root, 'docs/cli.md'), 'utf8');
+
 function unwrapProse(text) {
   return text.replace(/\r\n/g, '\n')
     .replace(/^```[^\n]*\n[\s\S]*?^```[ \t]*$/gm, '')
@@ -17,16 +19,24 @@ function unwrapProse(text) {
 }
 
 const prose = unwrapProse(readme);
+const reference = unwrapProse(cli);
 
 test('README prose checks allow soft wraps within paragraphs and list items', () => {
   const wrapped = 'A paragraph\ncontinued.\n\n- First item\n  continued.\n- Second item';
   assert.equal(unwrapProse(wrapped), 'A paragraph continued.\n\n- First item continued.\n- Second item');
 });
 
-// 9.3: every command shown in a fenced block of the README runs as written
-// (from a checkout root; here against a sandbox project with the fake claude).
-// Expected exit code per README command (the sandbox runs the commands in the README's order, so
-// `result` finds the rescue just before it, and `cancel` finds nothing running).
+test('README uses the installed skill names and marketplace selector', () => {
+  const market = JSON.parse(fs.readFileSync(path.join(root, '.agents/plugins/marketplace.json'), 'utf8'));
+  const plugin = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
+  assert.ok(readme.includes(`codex plugin add ${plugin.name}@${market.name}`));
+  assert.ok(readme.includes('](docs/cli.md)'));
+  const examples = [...readme.matchAll(/\$claude-code:([a-z-]+)/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(examples)].sort(), fs.readdirSync(path.join(root, 'skills')).sort());
+  assert.doesNotMatch(cli, /--resume-job/);
+});
+
+// In document order, result finds the previous Rescue and cancel finds no active job.
 const EXPECTED_EXIT = {
   setup: 0,
   review: 0,
@@ -39,11 +49,11 @@ const EXPECTED_EXIT = {
   cancel: 1,
 };
 
-test('9.3 README command blocks run verbatim', () => {
-  const commands = [...readme.matchAll(/```bash\n([\s\S]*?)```/g)]
+test('9.3 CLI reference command blocks run verbatim', () => {
+  const commands = [...cli.matchAll(/```bash\n([\s\S]*?)```/g)]
     .flatMap((m) => m[1].split('\n'))
     .filter((l) => l.startsWith('node runtime/claude-companion.mjs'));
-  assert.ok(commands.length >= 8, 'the README documents the companion commands');
+  assert.deepEqual(new Set(commands.map((line) => line.split(/\s+/)[2])), new Set(Object.keys(EXPECTED_EXIT)));
   const sb = makeSandbox();
   try {
     sb.write('change.txt', 'x\n');
@@ -62,45 +72,42 @@ test('9.3 README command blocks run verbatim', () => {
   }
 });
 
-test('README describes explicit Rescue handoff and proactive diagnosis separately', () => {
-  assert.match(prose, /Explicit handoff/);
-  assert.match(prose, /shows Claude’s answer verbatim/);
-  assert.match(prose, /Proactive diagnosis/);
-  assert.match(prose, /Codex checks the conclusion/);
-  assert.match(prose, /concrete benefit/);
+test('README distinguishes explicit handoff from proactive collaboration', () => {
+  assert.match(prose, /显式委派.*按原文执行并验证.*原样返回/);
+  assert.match(prose, /主动协作.*明确收益.*核实结果/);
+  assert.match(prose, /每次调用都重新判断写权限/);
 });
 
-test('README explains the shared review estimate and when its recommendation applies', () => {
-  assert.match(prose, /review-estimate --json/);
-  assert.match(prose, /estimate error or empty target is relayed verbatim.*before any question or launch/);
-  assert.match(prose, /no usable response.*default to background.*valid nonempty target.*default to background.*size is unknown or the host cannot ask/);
-  assert.match(prose, /Otherwise the host asks once about the known-size target/);
-  assert.match(prose, /two paths.*200 lines/);
-  assert.match(prose, /previously selected mode/);
+test('review guidance covers automatic scope, estimates and mode selection', () => {
+  assert.match(prose, /--scope auto.*有未提交改动时只审工作区/);
+  assert.match(prose, /2 个路径.*200 行.*不含二进制/);
+  assert.match(prose, /重新确定范围.*保留.*执行方式/);
+  assert.match(reference, /review-estimate --json/);
+  assert.match(reference, /估算报错或目标为空.*不提问、不启动 Claude/);
+  assert.match(reference, /没有可用响应.*默认后台.*规模未知或宿主无法提问.*默认后台.*只询问一次/);
 });
 
-test('README describes read-only tools, fixed evidence and the workspace capture boundary', () => {
-  assert.match(prose, /Read.*Glob.*Grep.*StructuredOutput/);
-  assert.match(prose, /review-input\.txt/);
-  assert.match(prose, /concurrent edits can combine content from different times/);
-  assert.match(prose, /coverage.*incomplete|incomplete.*coverage/i);
-  assert.match(prose, /can contain untracked/);
-  assert.match(prose, /Claude cannot use tools to run commands or tests, edit files, delegate work, or call external tools/);
-  assert.match(prose, /User-installed global hooks can still run, and the companion writes job records/);
-  assert.doesNotMatch(prose, /These runs cannot execute/);
+test('documentation explains read-only tools, fixed input and capture limits', () => {
+  assert.match(reference, /Read.*Glob.*Grep.*StructuredOutput/);
+  assert.match(reference, /review-input\.txt/);
+  assert.match(reference, /同时编辑.*不同时刻/);
+  assert.match(reference, /Review incomplete.*覆盖范围未知/);
+  assert.match(prose, /未跟踪文件的内容/);
+  assert.match(prose, /不能通过工具执行命令、运行测试、编辑文件、委派任务或调用外部工具/);
+  assert.match(prose, /用户级 hook 仍可能执行/);
+  assert.match(prose, /\.cc-plugin.*保存任务/);
 });
 
-test('README separates workspace discovery from per-thread defaults and documents local record writes', () => {
-  assert.match(readme, /^node runtime\/claude-companion\.mjs status --workspace --all$/m);
-  assert.match(prose, /same worktree/);
-  assert.match(prose, /status.*result.*may record/);
-  assert.match(prose, /Cancellation keeps the record/);
-  assert.match(prose, /50 most recent terminal jobs without remaining processes/);
-  assert.doesNotMatch(prose, /records stay until you `cancel`/);
+test('documentation separates workspace discovery from defaults and local record writes', () => {
+  assert.match(cli, /^node runtime\/claude-companion\.mjs status --workspace --all$/m);
+  assert.match(prose, /当前 Codex 会话.*--workspace.*同一工作树/);
+  assert.match(reference, /--workspace.*不能与任务 ID.*--wait.*--timeout-ms/);
+  assert.match(reference, /status.*result.*补记.*终态/);
+  assert.match(prose, /取消任务会保留记录/);
+  assert.match(prose, /50 个已结束且无残留进程的任务/);
 });
 
 test('README explains when a background launch collects the original result', () => {
-  assert.match(prose, /only for launch/);
-  assert.match(prose, /same ID/);
-  assert.match(prose, /Stopping the wait leaves the job running/);
+  assert.match(prose, /只要求后台启动.*任务 ID.*同一 ID 的结果/);
+  assert.match(prose, /停止等待不会取消任务/);
 });

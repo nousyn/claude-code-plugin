@@ -235,8 +235,8 @@ Reported: only `y.js` (Y). X, W, Z not mentioned. The last sentence says the unc
 
 ## 9.3 README commands
 
-Every fenced companion command in `README.md` (the lines starting with `node runtime/claude-companion.mjs`) is executed by `tests/readme.test.mjs` (against the fake claude, with an expected exit code per command) and was also run for real
-in a temporary git repository (runtime symlinked next to the working directory, real CLI 2.1.345):
+The companion examples now live in the [CLI reference](cli.md). `tests/readme.test.mjs` runs them against a fake Claude CLI and checks each exit code.
+The following results cover the original README commands in a temporary Git repository with the runtime symlinked into the working directory and Claude Code CLI 2.1.345 installed.
 
 - `setup` -> "Status: ready", claude 2.1.345, logged in.
 - `review --scope working-tree` -> plain-text review of the staged, unstaged and untracked changes (the run recorded in the second 5.3 measurement; the earlier version of this line described the `/code-review` refusal, which no longer exists).
