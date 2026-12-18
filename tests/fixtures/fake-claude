@@ -1,0 +1,84 @@
+#!/usr/bin/env node
+// Stand-in for the `claude` CLI. Behaviour comes from the FAKE_CLAUDE env var (JSON):
+//   answer        final answer text (default "fake answer")
+//   events        extra raw events/strings emitted before the result
+//   noResult      emit no result event
+//   resultExtra   fields merged into the result event (e.g. {"is_error":true})
+//   trailing      emit a system event after the result (default true)
+//   exitCode      exit code (default 0)
+//   stderr        text written to stderr
+//   signal        kill self with this signal after emitting
+//   sleepMs       stay alive this long before finishing
+//   holdFile      stay alive until this file exists (or until killed)
+//   childSleepMs  spawn a same-group `sleep` child; its pid goes to FAKE_CLAUDE_CHILD_PIDFILE
+//   toolCalls     [{name,input}] emitted as assistant tool_use events
+//   afterResultSleepMs  stay alive this long after emitting the result
+//   ignoreTerm    ignore SIGTERM (only SIGKILL stops it)
+//   refuseAuto    exit 1 with a message when --permission-mode auto is passed
+//   structured    structured_output for the result event
+//   loggedIn      for `auth status` (default true); version for --version
+// FAKE_CLAUDE_LOG: file that gets one JSON line per invocation {argv,cwd,pid,pgid}.
+import fs from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+
+const argv = process.argv.slice(2);
+const cfg = JSON.parse(process.env.FAKE_CLAUDE || '{}');
+const log = process.env.FAKE_CLAUDE_LOG;
+const pgid = Number(spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).stdout.trim());
+if (log) fs.appendFileSync(log, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid, pgid }) + '\n');
+
+// Exit only after stdout and stderr are flushed: process.exit() can truncate piped output.
+const exitAfterFlush = (code) => {
+  process.stdout.write('', () => process.stderr.write('', () => process.exit(code)));
+  return new Promise(() => {});
+};
+
+if (argv[0] === '--version') {
+  if (cfg.versionFail) await exitAfterFlush(1);
+  console.log(cfg.version || '2.1.345 (Claude Code)');
+  await exitAfterFlush(0);
+}
+if (argv[0] === 'auth' && argv[1] === 'status') {
+  const loggedIn = cfg.loggedIn !== false;
+  console.log(JSON.stringify({ loggedIn, authMethod: loggedIn ? 'claude.ai' : 'none' }, null, 2));
+  await exitAfterFlush(loggedIn ? 0 : 1);
+}
+
+const val = (flag) => {
+  const i = argv.indexOf(flag);
+  return i >= 0 ? argv[i + 1] : undefined;
+};
+const sessionId = val('--session-id') || val('--resume') || 'fake-session-id';
+const mode = val('--permission-mode');
+const emit = (o) => process.stdout.write((typeof o === 'string' ? o : JSON.stringify(o)) + '\n');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+if (cfg.ignoreTerm) process.on('SIGTERM', () => {});
+if (cfg.refuseAuto && mode === 'auto') {
+  process.stderr.write('Error: permission mode "auto" is not available for this account\n');
+  await exitAfterFlush(1);
+}
+if (cfg.childSleepMs) {
+  const child = spawn('sleep', [String(Math.ceil(cfg.childSleepMs / 1000))], { stdio: 'ignore' });
+  child.unref(); // must not keep this process alive: it exits and the child stays in the group
+  if (process.env.FAKE_CLAUDE_CHILD_PIDFILE) fs.writeFileSync(process.env.FAKE_CLAUDE_CHILD_PIDFILE, String(child.pid));
+}
+
+emit({ type: 'system', subtype: 'init', session_id: sessionId });
+for (const [i, call] of (cfg.toolCalls || []).entries()) {
+  emit({ type: 'assistant', session_id: sessionId, message: { role: 'assistant', content: [{ type: 'tool_use', id: `t${i}`, name: call.name, input: call.input }] } });
+}
+for (const e of cfg.events || []) emit(e);
+if (cfg.sleepMs) await sleep(cfg.sleepMs);
+if (cfg.holdFile) while (!fs.existsSync(cfg.holdFile)) await sleep(50);
+if (cfg.stderr) process.stderr.write(cfg.stderr);
+if (!cfg.noResult) {
+  const answer = cfg.answer ?? 'fake answer';
+  emit({ type: 'assistant', session_id: sessionId, message: { role: 'assistant', content: [{ type: 'text', text: answer }] } });
+  const result = { type: 'result', subtype: 'success', is_error: false, result: answer, session_id: sessionId, permission_denials: [], ...(cfg.structured ? { structured_output: cfg.structured } : {}), ...(cfg.resultExtra || {}) };
+  emit(result);
+  if (cfg.trailing !== false) emit({ type: 'system', subtype: 'ui_status', text: null });
+}
+if (cfg.afterResultSleepMs) await sleep(cfg.afterResultSleepMs);
+if (cfg.signal) process.kill(process.pid, cfg.signal);
+process.exitCode = cfg.exitCode ?? 0;

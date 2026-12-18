@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "claude-code",
+  "version": "0.1.0",
+  "description": "在 Codex 中调用本机 Claude Code CLI 进行代码审查与任务委托。",
+  "author": {
+    "name": "Nousyn"
+  },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Claude Code",
+        "shortDescription": "把代码审查和任务委托给本机的 Claude Code CLI",
+        "longDescription": "在 Codex 会话中调用本机 Claude Code：只读的代码审查与对抗式审查，以及可写或只读的 rescue 任务委托，支持后台运行、续接会话和任务管理。",
+        "developerName": "Nousyn",
+        "category": "Developer Tools",
+        "capabilities": ["Read", "Write"]
+      }
+    }
+  }
+}

@@ -57,16 +57,11 @@ companion 运行时 SHALL 从自身的安装位置定位 prompt 和 schema 等�
 - **WHEN** 以后需要支持一个新宿主
 - **THEN** 只需新增该宿主的清单和 `harnesses/<host>/runtime.md`，运行时代码无需任何改动
 
-### Requirement: 声明会话结束 hook
+### Requirement: 不声明 hook
 
-插件 SHALL 通过 `hooks/hooks.json` 声明一个 `SessionEnd` hook，用于在会话结束时清理任务。除此之外，插件 MUST NOT 声明 `Stop` 或其他任何 hook。
+插件 MUST NOT 声明任何 hook。当前 Codex 不加载插件自带的 hook（design D2），会话结束时不会自动清理任务。
 
-#### Scenario: 检查 hook 声明
+#### Scenario: 检查插件文件
 
-- **WHEN** 读取插件的 hook 配置
-- **THEN** 其中只有 `SessionEnd` 一个事件
-
-#### Scenario: hook 没有运行
-
-- **WHEN** Codex 没有执行插件 hook，例如用户还没有信任它
-- **THEN** 七个 skill 的功能照常可用，只是会话结束时不会自动终止仍在运行的任务
+- **WHEN** 检查插件目录
+- **THEN** 其中没有 `hooks/` 目录，清单中也没有 hook 声明

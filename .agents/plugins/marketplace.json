@@ -1,0 +1,20 @@
+{
+  "name": "claude-code",
+  "interface": {
+    "displayName": "Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "claude-code",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

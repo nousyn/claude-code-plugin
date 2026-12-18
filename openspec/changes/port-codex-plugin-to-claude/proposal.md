@@ -16,19 +16,20 @@
   - 以一次性的 `claude -p --output-format stream-json` 进程执行 Claude；
   - 自己负责后台 detach、任务落盘、进度提取和结果判定；
   - 不包含任何宿主判断。
-- `review` 调用 Claude Code 内置的 `/code-review`；`adversarial-review` 使用移植过来的对抗式 prompt，配合 `--json-schema` 输出结构化结果。两者都在只读权限下运行。
+- `review` 使用移植自 kimi-code-plugin 的标准审查 prompt，并把解析后的审查范围写入 prompt（实测内置 `/code-review` 无法按指定范围审查）；`adversarial-review` 使用移植过来的对抗式 prompt，配合 `--json-schema` 输出结构化结果。两者都在只读权限下运行，并且不加载被审仓库的项目级和本地设置，避免被审改动自带的 hook 在审查时执行。
 - `rescue` 支持以下能力：
   - `--model` 和 `--effort`；
   - 可写与只读两种模式：运行时不带 `--write` 时就是只读，skill 只在本次请求已授权修改时才加 `--write`；
   - `--resume` 和 `--fresh`；
   - 未指定 `--resume` / `--fresh`、存在可续接的任务、并且没有 rescue 正在运行时，先询问"继续上一个会话还是新开"；选择续接时，续接的就是询问时展示的那个任务。
-- 任务用 `CODEX_THREAD_ID` 标记所属会话。新增一个 `SessionEnd` hook，会话结束时只清理会话结束时所在的工作区：终止该会话在这里仍有进程的任务，并删除这些任务的记录和输出文件。同一会话在其他 worktree 中启动的任务，以及终止失败的任务，会保留下来，需要用 `cancel <id>` 手动处理，README 中会说明这一点。
+- 任务用 `CODEX_THREAD_ID` 标记所属会话。不提供会话结束 hook：宿主验收发现 Codex 不加载插件自带的 hook（design D2），与 kimi 一致，任务记录保留到被 `cancel` 或按历史保留规则过期。
 - 宿主适配说明放在 `harnesses/codex/runtime.md`，skill 本身不写宿主相关的工具调用。
 - 相对 kimi 骨架的修正：
   - 任务存储改为每个任务一个目录，记录采用原子写入，终态只能写入一次；
   - 运行时提供 `--json` 输出，并自行判定任务结果；
   - 状态目录由 `.kimi-plugin/` 改名为 `.cc-plugin/`，并且让 git 忽略它，不再需要在审查逻辑里专门排除；
-  - 只保留 Codex 一个宿主的清单和 harness。
+  - 只保留 Codex 一个宿主的清单和 harness；
+  - 状态目录的内容按不可信输入处理（design D9）：被 git 跟踪的内容、符号链接、格式不对的记录一律拒绝。
 - 明确不做的功能：
   - `transfer`（把 Codex 会话转为 Claude 会话）；
   - Stop review gate（每轮结束自动复核）；
@@ -38,11 +39,11 @@
 
 ### New Capabilities
 
-- `plugin-packaging`：插件清单、marketplace、skill 发现与调用策略、hook 声明，以及宿主适配层的边界。
+- `plugin-packaging`：插件清单、marketplace、skill 发现与调用策略，以及宿主适配层的边界。
 - `claude-readiness`：检查 `claude` CLI 是否安装和登录，缺失时提供安装引导。
 - `code-review`：只读的 review 和 adversarial-review，包括审查目标的选择、前台或后台的选择，以及输出约定。
 - `rescue-delegation`：把任务交给 Claude 执行，包括写权限、模型和 effort、会话续接，以及交付约定。
-- `job-management`：任务的落盘、会话隔离、`status` / `result` / `cancel`，以及会话结束时的清理。
+- `job-management`：任务的落盘、会话隔离、`status` / `result` / `cancel`。
 
 ### Modified Capabilities
 
@@ -50,10 +51,10 @@
 
 ## Impact
 
-- **新增文件**：仓库全部内容，包括 `plugin.json`、`.agents/plugins/marketplace.json`、`hooks/hooks.json`、`skills/*`、`harnesses/codex/runtime.md`、`runtime/**`、`tests/**`、`README.md`。
+- **新增文件**：仓库全部内容，包括 `plugin.json`、`.agents/plugins/marketplace.json`、`skills/*`、`harnesses/codex/runtime.md`、`runtime/**`、`tests/**`、`README.md`。
 - **外部依赖**：
   - 本机需要 Node.js ≥ 18.18；
-  - 需要已登录的 Claude Code CLI，且包含内置的 `/code-review`；
-  - Codex 需要支持根目录 `plugin.json` 和插件 hook（已在 0.177.4 上确认）。
+  - 需要已登录的 Claude Code CLI；
+  - Codex 需要支持根目录 `plugin.json`（已在 0.177.4 上确认）。
 - **运行时写入**：只写目标工作区根目录下的 `.cc-plugin/`，该目录对 git 不可见。
 - **费用**：每次 review 或 rescue 都会消耗用户的 Claude 额度。例如一次很小的 review 实测约 0.19 美元。

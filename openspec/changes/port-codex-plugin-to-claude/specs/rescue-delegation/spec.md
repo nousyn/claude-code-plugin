@@ -8,12 +8,17 @@
 
 ### Requirement: 原样转交任务
 
-`rescue` SHALL 把用户的任务文本原样交给 Claude，MUST NOT 改写任务内容或附加额外步骤。控制参数必须写在任务文本之前；从第一个不是控制参数的词开始，后面的所有内容（包括形如 `--model` 的文字）都视为任务文本。如果没有任务文本且没有指定 `--resume`，调用方 SHALL 先问用户要让 Claude 做什么，问清楚之前 MUST NOT 启动。
+`rescue` SHALL 把用户的任务文本原样交给 Claude，MUST NOT 改写任务内容或附加额外步骤。控制参数必须写在任务文本之前；从第一个不是控制参数的词、第一个不认识的 `--词`、或单独的 `--` 之后开始，后面的所有内容（包括形如 `--model`、`--write` 的文字）都视为任务文本。控制参数写成 `--选项=值` 时 SHALL 报错。如果没有任务文本且没有指定 `--resume`，调用方 SHALL 先问用户要让 Claude 做什么，问清楚之前 MUST NOT 启动。
 
 #### Scenario: 任务文本里包含类似参数的文字
 
 - **WHEN** 用户运行 `rescue 修复解析器，让它支持 --model 这个参数`
 - **THEN** Claude 收到的任务文本中完整保留 `--model 这个参数`，这几个字不会被当作模型选择
+
+#### Scenario: 任务文本以不认识的参数开头
+
+- **WHEN** 用户运行 `rescue --dry-run --write is not working`
+- **THEN** `--dry-run --write is not working` 整体作为任务文本，任务以只读模式运行
 
 #### Scenario: 没有给任务
 
@@ -122,7 +127,7 @@
 
 ### Requirement: 内部续接参数
 
-companion 另有一个内部参数 `--resume-job <id>`，只供 skill 在用户回答"续接"之后使用，不出现在面向用户的参数说明中。它续接指定任务的 Claude 会话：该任务不可续接，或当前工作区中属于当前会话的 rescue 有正在运行或仍有进程的时 SHALL 报错，MUST NOT 改选其他任务。`--resume-job` 必须带任务文本，没有时 SHALL 报错。`--resume-job` 与 `--resume`、`--fresh` 任意组合使用时 SHALL 报错。
+companion 另有一个内部参数 `--resume-job <id>`，只供 skill 在用户回答"续接"之后使用，不出现在面向用户的参数说明中。它续接指定任务的 Claude 会话：该任务不可续接，或当前工作区中属于当前会话的 rescue 有正在运行或仍有进程的时 SHALL 报错，MUST NOT 改选其他任务。`--resume-job` 必须带非空的任务 ID 和任务文本，缺少任一项时 SHALL 报错，MUST NOT 改为新开会话。`--resume-job` 与 `--resume`、`--fresh` 任意组合使用时 SHALL 报错。
 
 #### Scenario: 内部续接参数缺少任务文本
 

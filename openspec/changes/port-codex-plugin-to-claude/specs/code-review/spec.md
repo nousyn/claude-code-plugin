@@ -58,7 +58,7 @@
 
 ### Requirement: 没有可审查的内容时直接退出
 
-当选定的审查目标为空时，审查命令 SHALL 输出"没有可审查的内容"并正常退出，MUST NOT 启动 Claude。
+当选定的审查目标为空时，审查命令 SHALL 输出"没有可审查的内容"并正常退出，MUST NOT 启动 Claude；这时不检查 `claude` 是否可用。
 
 #### Scenario: 分支和 base 相同
 
@@ -67,7 +67,7 @@
 
 ### Requirement: 审查过程只读
 
-两种审查 SHALL 在 Claude CLI 的只读权限模式下运行。在这种模式下，Claude 的工具调用 MUST NOT 能修改文件，包括直接编辑文件和通过命令写文件。这项保证只覆盖 Claude 自己的工具调用，不覆盖用户在全局配置中自行安装的 hook。调用方 SHALL 原样返回审查输出，MUST NOT 根据审查结论自行修复代码。
+两种审查 SHALL 在 Claude CLI 的只读权限模式下运行。在这种模式下，Claude 的工具调用 MUST NOT 能修改工作区中的文件，包括直接编辑文件和通过命令写文件。plan 模式下 Claude 写入它自己在 `~/.claude/plans/` 下的计划文件不在此列。这项保证只覆盖 Claude 自己的工具调用，不覆盖用户在全局配置中自行安装的 hook。只读审查 MUST NOT 加载被审仓库的项目级和本地设置（包括其中的 hook），只加载用户级设置。调用方 SHALL 原样返回审查输出，MUST NOT 根据审查结论自行修复代码。
 
 #### Scenario: Claude 试图编辑文件
 
@@ -79,34 +79,44 @@
 - **WHEN** 审查过程中，Claude 尝试执行会写入文件的命令，例如 `echo x > f`
 - **THEN** 这条命令被 CLI 拒绝，结果事件中留有拒绝记录，工作区中不出现新文件
 
+#### Scenario: Claude 主动放弃写入
+
+- **WHEN** 审查过程中被要求写文件，Claude 在只读模式下主动放弃，没有发起写入尝试
+- **THEN** 工作区保持不变，结果事件中没有拒绝记录；这同样满足只读要求
+
+#### Scenario: 被审分支自带 hook
+
+- **WHEN** 被审分支提交了 `.claude/settings.json`，其中配置了会执行命令的 hook，用户运行 `review` 或 `adversarial-review`
+- **THEN** 嵌套的 Claude 不加载这份设置，hook 不会执行
+
 #### Scenario: 审查发现问题之后
 
 - **WHEN** 审查结果列出了若干问题
 - **THEN** Codex 原样展示审查结果并结束，不自行开始修复
 
-### Requirement: 标准审查使用 Claude 内置审查器
+### Requirement: 标准审查使用审查 prompt
 
-`review` SHALL 调用 Claude Code 内置的 `/code-review` 审查选定目标，实际审查的范围 MUST 与解析出的目标一致。对于内置审查器无法准确限定的目标类型，`review` SHALL 报错，建议改用 `adversarial-review`，且不启动 Claude。`review` MUST NOT 接受自定义的关注点文字；用户附带了关注点文字时，SHALL 报错并建议改用 `adversarial-review`。
+`review` SHALL 使用移植的标准审查 prompt 审查选定目标，并 MUST 把解析出的审查范围写入 prompt：工作区目标说明要审查已暂存、未暂存的改动和未跟踪文件；分支目标给出 base ref，并要求与分叉点比较。Claude 实际审查的范围 SHALL 与解析出的目标一致。`review` MUST NOT 接受自定义的关注点文字；用户附带了关注点文字时，SHALL 报错并建议改用 `adversarial-review`。`review` 只接受 `--json`、`--background`、`--wait`、`--base <ref>`、`--scope <scope>`，遇到其他参数（包括 `--scope=branch` 这种写法）SHALL 报错，MUST NOT 启动 Claude。结果 SHALL 以 `Target: <审查目标>` 开头，其后原样附上 Claude 的回答。
 
 #### Scenario: 附带了关注点文字
 
 - **WHEN** 用户运行 `review 看看缓存设计`
 - **THEN** 命令报错，提示改用 `adversarial-review 看看缓存设计`
 
+#### Scenario: 不认识的参数
+
+- **WHEN** 用户运行 `review --help` 或 `review --scope=branch`
+- **THEN** 命令报错，不启动 Claude，也不创建任务
+
+#### Scenario: 范围写入 prompt
+
+- **WHEN** 用户运行 `review --base main`
+- **THEN** 发给 Claude 的 prompt 中包含 base ref `main` 和"与分叉点比较"的说明
+
 #### Scenario: 审查范围准确
 
-- **WHEN** 仓库中同时存在已提交的分支改动、已暂存的改动、未暂存的改动和未跟踪的文件，四者中各有一个可以识别的问题，用户对一种内置审查器支持的目标类型运行 `review --wait`
+- **WHEN** 仓库中同时存在已提交的分支改动、已暂存的改动、未暂存的改动和未跟踪的文件，四者中各有一个可以识别的问题，用户运行 `review --scope working-tree --wait` 或 `review --base <ref> --wait`
 - **THEN** Claude 实际执行的命令（记录在任务的事件日志中）读取的是该目标的范围，输出不涉及范围外的问题；范围内的问题是否全部报出只作参考，不作为通过条件
-
-#### Scenario: 目标类型不受支持
-
-- **WHEN** 用户请求的目标类型，内置审查器无法准确限定
-- **THEN** `review` 报错并建议改用 `adversarial-review`，不启动 Claude，也不创建任务
-
-#### Scenario: 内置审查器不可用
-
-- **WHEN** 本机 Claude CLI 中没有 `/code-review` 内置命令
-- **THEN** `review` 失败，原样展示 CLI 的错误，并提示升级 Claude Code
 
 ### Requirement: 对抗式审查输出结构化结果
 
@@ -119,8 +129,8 @@
 
 #### Scenario: 结构化输出解析失败
 
-- **WHEN** Claude 返回的结果不符合 schema
-- **THEN** `result` 回退为展示原始回答，并注明结构化解析失败
+- **WHEN** Claude 返回的结果不符合 schema，包括字段缺失、类型或取值不对、行号范围倒置、出现多余字段
+- **THEN** `result` 回退为展示原始回答，并注明结构化解析失败；没有普通回答时，展示 Claude 返回的原始结构化内容
 
 ### Requirement: 选择前台还是后台
 
