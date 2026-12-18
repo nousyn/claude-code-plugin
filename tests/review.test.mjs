@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { makeSandbox, root } from './helpers.mjs';
+import { unreadReviewLines } from '../runtime/lib/judge.mjs';
+import * as store from '../runtime/lib/store.mjs';
+import { makeSandbox, root, waitFor } from './helpers.mjs';
 
 const promptOf = (call) => call.argv.at(-1);
 const flagValue = (argv, flag) => argv[argv.indexOf(flag) + 1];
@@ -26,8 +28,8 @@ test('5.1 the four targets; the stub receives the resolved scope', () => {
     const mb = sb.git(['merge-base', 'HEAD', 'main']);
     const branchScope = (p) => {
       assert.match(p, /Target: branch diff against main/);
-      assert.ok(p.includes(`git diff ${mb} HEAD`), 'the prompt compares from the resolved merge-base, not the moving ref');
-      assert.ok(p.includes(`git log ${mb}..HEAD`));
+      assert.ok(p.includes(`merge-base ${mb}`), 'the prompt names the resolved merge-base');
+      assert.ok(p.includes(`commit ${sb.git(['rev-parse', 'HEAD'])}`));
     };
     // clean tree -> branch diff against main (auto)
     let r = reviewRun(sb, ['review', '--json']);
@@ -118,7 +120,7 @@ test('5.1 .cc-plugin records neither count as changes nor hide a branch diff', (
     featureBranch(sb);
     const branch = reviewRun(sb, ['review', '--json']);
     assert.equal(branch.status, 0, branch.stderr);
-    assert.ok(promptOf(sb.runs().at(-1)).includes(`git diff ${sb.git(['merge-base', 'HEAD', 'main'])} HEAD`));
+    assert.ok(promptOf(sb.runs().at(-1)).includes(`merge-base ${sb.git(['merge-base', 'HEAD', 'main'])}`));
   } finally {
     sb.cleanup();
   }
@@ -132,7 +134,7 @@ test('5.2 review uses its own prompt in plan mode: plain text, no schema, scope 
     sb.write('c.txt', 'c');
     const r = reviewRun(sb, ['review', '--wait'], { answer: 'Found: a.js:3 high severity' });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /^Target: working tree diff\n\nFound: a\.js:3 high severity/);
+    assert.match(r.stdout, /^Target: working tree diff \(captured .+\).*Review incomplete.*\n\nFound: a\.js:3 high severity/);
     const call = sb.runs()[0];
     const argv = call.argv;
     assert.equal(flagValue(argv, '--permission-mode'), 'plan');
@@ -145,12 +147,12 @@ test('5.2 review uses its own prompt in plan mode: plain text, no schema, scope 
     assert.match(prompt, /STRICT RULE — READ ONLY/);
     assert.match(prompt, /Target: working tree diff/);
     assert.match(prompt, WORKING_TREE_SCOPE);
-    assert.match(prompt, /git diff --cached/);
+    assert.match(prompt, /Read fixed review material:/);
     assert.match(prompt, /untracked/);
     assert.doesNotMatch(prompt, /\bmain\b.*\.\.\./, 'a working-tree prompt compares with no ref');
     assert.doesNotMatch(prompt, /kimi/i);
-    assert.match(prompt, /Read only the files the target lists/);
-    assert.match(prompt, /must not mention, list or hint at problems outside the scope/);
+    assert.match(prompt, /Use supplementary source only to interpret/);
+    assert.match(prompt, /Do not mention, list or hint at out-of-scope problems/);
     // review jobs carry no resume command
     assert.doesNotMatch(r.stdout, /claude --resume/);
   } finally {
@@ -169,8 +171,8 @@ test('5.2 a branch target writes the base ref and the fork-point comparison into
     const call = sb.runs()[0];
     const prompt = promptOf(call);
     assert.match(prompt, /Target: branch diff against base/);
-    assert.ok(prompt.includes(`git diff ${mergeBase} HEAD`));
     assert.ok(prompt.includes(`merge-base ${mergeBase}`));
+    assert.ok(prompt.includes(`commit ${sb.git(['rev-parse', 'HEAD'])}`));
     assert.match(prompt, /fork point/);
     assert.doesNotMatch(prompt, /--cached/, 'a branch prompt does not point at the working tree');
     assert.equal(flagValue(call.argv, '--permission-mode'), 'plan');
@@ -213,7 +215,7 @@ test('5.4 adversarial-review: prompt carries scope and focus, schema goes throug
     let call = sb.runs().at(-1);
     let prompt = promptOf(call);
     assert.match(prompt, /Target: working tree diff/);
-    assert.match(prompt, /git diff --cached/);
+    assert.match(prompt, /Read fixed review material:/);
     assert.ok(prompt.includes(`User focus: ${focus}`), 'focus text is passed verbatim');
     assert.doesNotMatch(prompt, /\{\{\w+\}\}/);
     assert.match(prompt, /You are Claude/);
@@ -231,8 +233,8 @@ test('5.4 adversarial-review: prompt carries scope and focus, schema goes throug
     assert.equal(r.status, 0, r.stderr);
     prompt = promptOf(sb.runs().at(-1));
     assert.match(prompt, /Target: branch diff against main/);
-    assert.ok(prompt.includes(`git diff ${base} HEAD`));
     assert.ok(prompt.includes(`merge-base ${base}`));
+    assert.ok(prompt.includes(`commit ${sb.git(['rev-parse', 'HEAD'])}`));
     assert.match(prompt, /fork point/);
     assert.ok(prompt.includes('User focus: attack the cache'));
     // no focus: the placeholder sentence is used
@@ -305,14 +307,14 @@ test('F185 a standard review result starts with the resolved target label, Claud
     // clean tree on a feature branch: branch target
     let r = reviewRun(sb, ['review', '--wait', '--json'], { answer: 'ANSWER ONE' });
     let out = r.json();
-    assert.equal(out.text, 'Target: branch diff against main\n\nANSWER ONE\n');
-    assert.match(out.result, /^Target: branch diff against main\n\nANSWER ONE$/);
+    assert.match(out.text, /^Target: branch diff against main \(merge-base [0-9a-f]+, head [0-9a-f]+\).*Review incomplete.*\n\nANSWER ONE\n$/);
+    assert.equal(out.result + '\n', out.text);
     // the stored result shows the same
     const again = sb.run(['result', out.id, '--json']).json();
     assert.equal(again.text, out.text);
     sb.write('c.txt', 'c');
     r = reviewRun(sb, ['review', '--wait', '--json'], { answer: 'ANSWER TWO' });
-    assert.equal(r.json().text, 'Target: working tree diff\n\nANSWER TWO\n');
+    assert.match(r.json().text, /^Target: working tree diff \(captured .+\).*Review incomplete.*\n\nANSWER TWO\n$/);
   } finally {
     sb.cleanup();
   }
@@ -379,6 +381,435 @@ test('--option=value errors keep the JSON contract: one JSON object on stdout, e
     // an unknown --word still starts the free text, so a later --json is text and not JSON mode
     const text = reviewRun(sb, ['rescue', '--dry-run', '--json', 'x']);
     assert.throws(() => JSON.parse(text.stdout));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('review-estimate resolves like review, needs no Claude, and leaves history untouched', () => {
+  const sb = makeSandbox({ withClaude: false });
+  try {
+    const estimate = (...args) => sb.run(['review-estimate', '--json', ...args], { env: sb.bareEnv() });
+    assert.equal(estimate('--base', 'main').json().status, 'empty');
+    assert.match(estimate('--base', 'missing').json().error, /does not exist/);
+    assert.match(estimate('--scope', 'bad').json().error, /Unsupported review scope/);
+    sb.git(['checkout', '-q', '-b', 'feature']);
+    sb.write('branch', 'one\ntwo\n');
+    sb.git(['add', 'branch']);
+    sb.git(['commit', '-qm', 'branch change']);
+    const defaultBranch = estimate().json();
+    assert.equal(defaultBranch.status, 'ready');
+    assert.equal(defaultBranch.target.baseRef, 'main');
+    assert.equal(defaultBranch.size.paths, 1);
+    sb.write('untracked', 'line\n');
+    assert.equal(estimate().json().target.mode, 'working-tree');
+    assert.equal(estimate('--base', 'main', '--scope', 'working-tree').json().target.mode, 'branch');
+    assert.deepEqual(sb.calls(), []);
+    assert.equal(fs.existsSync(sb.stateDir()), false);
+
+    const endedAt = new Date(0).toISOString();
+    for (let i = 0; i <= store.MAX_FINISHED_JOBS; i++) {
+      const id = `estimate-history-${i}`;
+      store.createJobDir(sb.repo, id);
+      store.writeJobRecord(sb.repo, id, {
+        id, kind: 'review', startedAt: endedAt, recorder: { pid: 999999, lstart: null }, group: null,
+      });
+      store.writeFinal(sb.repo, id, { status: 'completed', endedAt });
+    }
+    const history = store.listJobs(sb.repo);
+    assert.equal(history.length, store.MAX_FINISHED_JOBS + 1);
+    assert.equal(estimate().json().status, 'ready');
+    assert.deepEqual(store.listJobs(sb.repo), history);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('Git paths with invalid UTF-8 make estimates unknown and cannot alias a valid pathname', () => {
+  const sb = makeSandbox();
+  try {
+    // macOS rejects raw non-UTF-8 names, so the Git stub emits the raw Linux-style records.
+    sb.write('raw-\uFFFD', 'LEGAL REPLACEMENT CHARACTER\n');
+    const git = process.env.PATH.split(path.delimiter).map((dir) => path.join(dir, 'git')).find((file) => fs.existsSync(file));
+    const bytes = path.join(sb.tmp, 'raw-output');
+    fs.writeFileSync(path.join(sb.bin, 'git'), `#!/bin/sh
+if [ "$1" = status ] && [ "$TEST_GIT_COMMAND" = status ]; then exec cat "$TEST_RAW_GIT"; fi
+for arg do
+  if [ "$arg" = --numstat ] && [ "$TEST_GIT_COMMAND" = numstat ]; then exec cat "$TEST_RAW_GIT"; fi
+done
+exec "$TEST_REAL_GIT" "$@"
+`, { mode: 0o755 });
+    const estimate = (command) => sb.run(['review-estimate', '--json'], {
+      env: sb.env({ TEST_REAL_GIT: git, TEST_RAW_GIT: bytes, TEST_GIT_COMMAND: command }),
+    }).json();
+
+    assert.equal(estimate('normal').size.added, 1);
+    fs.writeFileSync(bytes, Buffer.concat([Buffer.from('?? raw-'), Buffer.from([0xe9, 0]), Buffer.from('?? raw-\uFFFD\0')]));
+    const status = estimate('status');
+    assert.equal(status.status, 'ready');
+    assert.equal(status.empty, false);
+    assert.equal(status.size, null);
+    assert.equal(status.recommendedMode, 'background');
+    const review = sb.run(['review', '--json', '--background'], {
+      env: sb.env({ TEST_REAL_GIT: git, TEST_RAW_GIT: bytes, TEST_GIT_COMMAND: 'status' }),
+    }).json();
+    assert.equal(review.status, 'failed');
+    assert.match(review.reason, /path.*UTF-8/i);
+    assert.equal(fs.existsSync(sb.jobFile(review.id, 'review-input.txt')), false);
+    assert.deepEqual(sb.runs(), []);
+
+    fs.writeFileSync(bytes, Buffer.concat([Buffer.from('1\t0\traw-'), Buffer.from([0xe9, 0])]));
+    const stat = estimate('numstat');
+    assert.equal(stat.status, 'ready');
+    assert.equal(stat.empty, false);
+    assert.equal(stat.size, null);
+    assert.equal(stat.recommendedMode, 'background');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('valid review target falls back to background when Git cannot produce size statistics', () => {
+  const sb = makeSandbox();
+  try {
+    sb.write('untracked', 'line\n');
+    const git = (process.env.PATH ?? '').split(path.delimiter).map((dir) => path.join(dir, 'git')).find((file) => fs.existsSync(file));
+    fs.writeFileSync(path.join(sb.bin, 'git'), '#!/bin/sh\nfor arg do [ "$arg" = --numstat ] && exit 2; done\nexec "$TEST_REAL_GIT" "$@"\n', { mode: 0o755 });
+    const r = sb.run(['review-estimate', '--json'], { env: sb.env({ TEST_REAL_GIT: git }) });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const out = r.json();
+    assert.equal(out.target.mode, 'working-tree');
+    assert.equal(out.status, 'ready');
+    assert.equal(out.size, null);
+    assert.equal(out.recommendedMode, 'background');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('both review modes publish the fixed branch and workspace material before Claude can finish', async () => {
+  for (const [kind, scope] of [['review', 'branch'], ['adversarial-review', 'working-tree']]) {
+    const sb = makeSandbox();
+    try {
+      const base = sb.git(['rev-parse', 'HEAD']);
+      sb.git(['checkout', '-qb', 'feature']);
+      sb.write('branch', 'FROZEN COMMIT\n');
+      sb.write('delete-me', 'DELETED FILE\n');
+      sb.write('rename-me', 'RENAMED FILE\n');
+      sb.git(['add', '.']);
+      sb.git(['commit', '-qm', 'first']);
+      const head = sb.git(['rev-parse', 'HEAD']);
+      sb.write('a.txt', 'INDEX CHANGE\n');
+      sb.git(['add', 'a.txt']);
+      sb.write('a.txt', 'a\n'); // staged/unstaged cancel if combined
+      fs.unlinkSync(path.join(sb.repo, 'delete-me'));
+      sb.git(['mv', 'rename-me', 'renamed']);
+      sb.write('untracked', 'FROZEN UNTRACKED\n');
+      const hold = path.join(sb.tmp, 'release');
+      const f = { holdFile: hold, answer: 'Raw response.' };
+      const args = ['--json', '--scope', scope];
+      const result = scope === 'branch'
+        ? reviewRun(sb, [kind, ...args, '--background'], f)
+        : sb.start([kind, ...args, '--wait'], { env: sb.env({ fake: f }) });
+      let id;
+      if (scope === 'branch') {
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+        id = result.json().id;
+      } else {
+        id = await waitFor(() => sb.jobIds().find((jobId) => fs.existsSync(sb.jobFile(jobId, 'job.json'))));
+      }
+      const material = fs.readFileSync(sb.jobFile(id, 'review-input.txt'), 'utf8');
+      await waitFor(() => sb.runs().length === 1);
+      const detail = sb.run(['status', '--json', id]).json();
+      assert.match(detail.text, /Target:/);
+      if (scope === 'branch') {
+        assert.deepEqual([detail.target.baseRef, detail.target.mergeBase, detail.target.headSha], ['main', base, head]);
+        assert.match(material, /FROZEN COMMIT/);
+        assert.doesNotMatch(material, /INDEX CHANGE|FROZEN UNTRACKED/);
+      } else {
+        assert.match(material, /\+INDEX CHANGE[\s\S]*-INDEX CHANGE/);
+        assert.match(material, /deleted file mode[\s\S]*DELETED FILE/);
+        assert.match(material, /rename from rename-me\nrename to renamed/);
+        assert.match(material, /FROZEN UNTRACKED/);
+        assert.ok(detail.target.captureStartedAt <= detail.target.captureEndedAt);
+        assert.match(detail.text, /concurrent edits may combine content from different times/i);
+      }
+      fs.unlinkSync(path.join(sb.repo, 'untracked'));
+      sb.write('a.txt', 'LATER EDIT\n');
+      sb.write('branch', 'LATER COMMIT\n');
+      sb.write('later', 'LATER UNTRACKED\n');
+      sb.git(['add', 'branch']);
+      sb.git(['commit', '-qm', 'late']);
+      sb.git(['branch', '-f', 'main', 'HEAD']);
+      assert.equal(fs.readFileSync(sb.jobFile(id, 'review-input.txt'), 'utf8'), material);
+      fs.writeFileSync(hold, '');
+      if (scope === 'branch') await waitFor(() => fs.existsSync(sb.jobFile(id, 'final.json')));
+      const finished = scope === 'branch' ? sb.run(['result', '--json', id]).json() : (await result.done).json();
+      assert.equal(finished.status, 'completed');
+      assert.deepEqual(finished.target, detail.target);
+      assert.match(finished.text, /^Target:/);
+      assert.match(finished.text, /Raw response\./);
+    } finally {
+      sb.cleanup();
+    }
+  }
+});
+
+test('a workspace capture failure is recorded without launching Claude or leaving a running job', () => {
+  const sb = makeSandbox();
+  try {
+    sb.write('vanishes', 'present at selection');
+    const git = (process.env.PATH ?? '').split(path.delimiter).map((dir) => path.join(dir, 'git')).find((file) => fs.existsSync(file));
+    fs.writeFileSync(path.join(sb.bin, 'git'), '#!/bin/sh\n"$TEST_REAL_GIT" "$@"\ncode=$?\n[ "$1" != status ] || /bin/rm -f vanishes\nexit "$code"\n', { mode: 0o755 });
+    const run = sb.run(['review', '--json', '--background'], { env: sb.env({ TEST_REAL_GIT: git }) });
+    assert.equal(run.status, 1);
+    const failed = run.json();
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.text, /Cannot capture untracked path "vanishes"/);
+    assert.equal(sb.readJob(failed.id, 'final.json').status, 'failed');
+    assert.deepEqual(sb.runs(), []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('non-UTF-8 Git patch is a recorded capture failure before Claude starts', () => {
+  const sb = makeSandbox();
+  try {
+    sb.write('a.txt', Buffer.from([0xe9, 0x0a]));
+    sb.git(['add', 'a.txt']);
+    const run = reviewRun(sb, ['review', '--json', '--background']);
+    const failed = run.json();
+    assert.equal(run.status, 1);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.reason, /git diff.*UTF-8/i);
+    assert.equal(sb.readJob(failed.id, 'final.json').status, 'failed');
+    assert.equal(fs.existsSync(sb.jobFile(failed.id, 'review-input.txt')), false);
+    assert.deepEqual(sb.runs(), []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+for (const stage of ['streaming', 'published', 'handoff']) {
+  test(`maintenance protects a live review capture and handles interruption at ${stage}`, async () => {
+    const sb = makeSandbox();
+    let run;
+    try {
+      sb.write('a.txt', 'changed\n');
+      sb.git(['add', 'a.txt']);
+      const gate = path.join(sb.tmp, 'paused');
+      const hook = path.join(sb.tmp, 'pause.cjs');
+      fs.writeFileSync(hook, `
+const fs = require('node:fs');
+const write = fs.writeFileSync;
+const open = fs.openSync;
+const remove = fs.rmSync;
+let material;
+function pause() {
+  write(process.env.REVIEW_TEST_GATE, '');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+}
+fs.openSync = (file, ...args) => {
+  const fd = open(file, ...args);
+  if (typeof file === 'string' && file.includes('/review-input.txt.tmp-')) material = fd;
+  return fd;
+};
+fs.writeFileSync = (file, bytes, ...args) => {
+  write(file, bytes, ...args);
+  if (process.env.REVIEW_TEST_STAGE === 'streaming' && file === material && Buffer.isBuffer(bytes)) pause();
+  if (process.env.REVIEW_TEST_STAGE === 'handoff' && typeof file === 'string' && file.endsWith('/request.json')) pause();
+};
+fs.rmSync = (file, ...args) => {
+  remove(file, ...args);
+  if (process.env.REVIEW_TEST_STAGE === 'published' && typeof file === 'string' && file.includes('/review-input.txt.tmp-')) pause();
+};
+`);
+      run = sb.start(['review', '--json', '--background'], {
+        env: sb.env({ NODE_OPTIONS: '--require=' + hook, REVIEW_TEST_STAGE: stage, REVIEW_TEST_GATE: gate }),
+      });
+      await waitFor(() => fs.existsSync(gate), { what: 'review paused at ' + stage });
+      const [id] = sb.jobIds();
+      const directory = store.jobDir(sb.repo, id);
+      const published = sb.jobFile(id, store.REVIEW_INPUT_FILE);
+      assert.equal(fs.existsSync(sb.jobFile(id, 'job.json')), false);
+      assert.equal(fs.existsSync(published), stage !== 'streaming');
+      if (stage === 'streaming') {
+        const temporary = fs.readdirSync(directory).find((file) => file.startsWith('review-input.txt.tmp-'));
+        assert.ok(fs.statSync(path.join(directory, temporary)).size > 0);
+      }
+
+      const listing = ['status', '--workspace', '--all', '--json'];
+      assert.equal(sb.run(listing).status, 0);
+      assert.ok(fs.existsSync(directory), 'listing keeps the capture while its owner is alive');
+      assert.equal(run.child.kill('SIGKILL'), true);
+      assert.equal((await run.done).signal, 'SIGKILL');
+      assert.deepEqual(sb.runs(), []);
+
+      assert.equal(sb.run(['review-estimate', '--json']).status, 0);
+      assert.ok(fs.existsSync(directory), 'estimation does not run maintenance');
+      assert.equal(sb.run(listing, { env: sb.env({ CC_PLUGIN_TEST_PROBE_EPERM: String(run.child.pid) }) }).status, 0);
+      assert.ok(fs.existsSync(directory), 'an inconclusive process probe cannot authorize cleanup');
+
+      if (stage === 'published') {
+        assert.equal(sb.run(['rescue', '--json', '--wait', 'next task']).status, 0);
+      } else {
+        const statuses = await Promise.all([sb.start(listing).done, sb.start(listing).done]);
+        assert.ok(statuses.every((status) => status.status === 0));
+      }
+      assert.equal(fs.existsSync(directory), stage === 'handoff');
+    } finally {
+      if (run) {
+        run.child.kill('SIGKILL');
+        await run.done;
+      }
+      sb.cleanup();
+    }
+  });
+}
+
+test('the companion saves a complete Git patch larger than 64 MiB before launching Claude', () => {
+  const sb = makeSandbox();
+  try {
+    const repetitions = 65;
+    const chunk = Buffer.alloc(1024 * 1024, 'x');
+    const file = path.join(sb.repo, 'a.txt');
+    const fd = fs.openSync(file, 'w');
+    try {
+      fs.writeFileSync(fd, 'BEGIN-LARGE:');
+      for (let i = 0; i < repetitions; i++) fs.writeFileSync(fd, chunk);
+      fs.writeFileSync(fd, ':END-LARGE\n');
+    } finally {
+      fs.closeSync(fd);
+    }
+    const run = reviewRun(sb, ['review', '--json', '--wait', '--scope', 'working-tree']);
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    const review = run.json();
+    assert.equal(review.status, 'completed');
+    assert.match(review.text, /coverage unknown/);
+    const material = fs.openSync(sb.jobFile(review.id, 'review-input.txt'), 'r');
+    try {
+      const header = Buffer.alloc(4096);
+      const count = fs.readSync(material, header, 0, header.length, 0);
+      const start = header.subarray(0, count).indexOf('+BEGIN-LARGE:');
+      assert.ok(start >= 0);
+      const tail = ':END-LARGE\n\n## Untracked files\n(none)\n';
+      const offset = start + '+BEGIN-LARGE:'.length + repetitions * chunk.length;
+      assert.equal(fs.fstatSync(material).size, offset + tail.length);
+      const end = Buffer.alloc(tail.length);
+      assert.equal(fs.readSync(material, end, 0, end.length, offset), tail.length);
+      assert.equal(end.toString(), tail);
+    } finally {
+      fs.closeSync(material);
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('both prompts direct Claude to the fixed input in segments without passing material through argv', () => {
+  for (const kind of ['review', 'adversarial-review']) {
+    const sb = makeSandbox();
+    try {
+      const line = 'MATERIAL_BODY_SENTINEL ' + 'x'.repeat(180);
+      sb.write('large', (line + '\n').repeat(2000));
+      const args = [kind, '--wait', '--json'];
+      if (kind === 'adversarial-review') args.push('--', 'check retries');
+      const out = reviewRun(sb, args).json();
+      assert.equal(out.status, 'completed');
+      const prompt = promptOf(sb.runs()[0]);
+      assert.match(prompt, /^Read fixed review material: ".+\/review-input\.txt"$/m);
+      assert.match(prompt, /read every line[\s\S]*segments/i);
+      assert.match(prompt, /entire reply within the review scope, including the summary and explanations/);
+      assert.match(prompt, /Do not mention, list or hint at out-of-scope problems/);
+      assert.match(prompt, /Use supplementary source only to interpret the captured changes/);
+      assert.match(prompt, /If a segment cannot be read, state the gap/);
+      assert.doesNotMatch(prompt, /MATERIAL_BODY_SENTINEL|git diff|git status|git log/);
+      assert.ok(prompt.length < 12000);
+      assert.ok(fs.statSync(sb.jobFile(out.id, 'review-input.txt')).size > 300000);
+    } finally {
+      sb.cleanup();
+    }
+  }
+});
+
+test('reported review coverage uses actual successful Read contents, not requests, duplicates or a verdict', async () => {
+  const approve = { verdict: 'approve', summary: 'Model says done.', findings: [], next_steps: [] };
+  for (const kind of ['review', 'adversarial-review']) {
+    const sb = makeSandbox();
+    try {
+      sb.write('large', 'patch data\n'.repeat(400));
+      const args = [kind, '--json', '--scope', 'working-tree'];
+      const base = kind === 'review' ? { answer: 'Model says done.' } : { structured: approve };
+      const complete = reviewRun(sb, [...args, '--wait'], {
+        ...base, readChunks: [{ offset: 1, limit: 200 }, { offset: 201, limit: 200 }, { offset: 401, limit: 100 }],
+      }).json();
+      assert.equal(complete.status, 'completed', complete.text);
+      assert.doesNotMatch(complete.text, /Review incomplete/);
+      const partial = reviewRun(sb, [...args, '--wait'], {
+        ...base,
+        readChunks: [
+          { offset: 1, limit: 200 },
+          { offset: 1, limit: 200 },
+          { offset: 201, limit: 200, error: true },
+          { offset: 401, limit: 9, actual: 2, truncated: true },
+          { offset: 201, limit: 200, truncatedResult: true },
+        ],
+      }).json();
+      assert.equal(partial.status, 'completed');
+      assert.match(partial.text, /^Target: .*Review incomplete.*review-input\.txt.*201-/);
+      assert.match(partial.text, /Model says done\./);
+      if (kind !== 'review') assert.deepEqual(partial.structured, approve);
+
+      const started = reviewRun(sb, [...args, '--background'], { ...base, readChunks: [{ offset: 1, limit: 200 }] }).json();
+      await waitFor(() => fs.existsSync(sb.jobFile(started.id, 'final.json')));
+      const taken = sb.run(['result', '--json', started.id]).json();
+      assert.equal(taken.status, 'completed');
+      assert.match(taken.text, /^Target: .*Review incomplete.*review-input\.txt.*201-/);
+      const noEvidence = reviewRun(sb, [...args, '--wait'], base).json();
+      assert.match(noEvidence.text, /^Target: .*Review incomplete.*coverage unknown/);
+    } finally {
+      sb.cleanup();
+    }
+  }
+});
+
+test('numbered Read text blocks verify all returned segments and reject truncated or mislabeled lines', () => {
+  const filePath = '/synthetic/review-input.txt';
+  const input = 'one\ntwo\nthree\nfour';
+  const read = (startLine, returned, text, totalLines = 4) => {
+    const id = String(startLine);
+    return [
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: filePath } }] } },
+      {
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text }] }] },
+        tool_use_result: { type: 'text', file: { filePath, content: returned, startLine, numLines: 2, totalLines } },
+      },
+    ];
+  };
+  const sb = makeSandbox();
+  try {
+    const file = path.join(sb.tmp, 'material');
+    fs.writeFileSync(file, input);
+    const fd = fs.openSync(file, 'r');
+    try {
+      const first = read(1, 'one\ntwo', '1\tone\n2\ttwo');
+      const remainder = (text) => unreadReviewLines([...first, ...read(3, 'three\nfour', text)], filePath, fd);
+      assert.deepEqual(remainder('3\tthree\n4\tfour'), []);
+      assert.deepEqual(remainder('3\tthree'), ['3-4']);
+      assert.deepEqual(remainder('2\tthree\n4\tfour'), ['3-4']);
+
+      // The verified window starts after a checkpoint and a line larger than a read chunk.
+      fs.writeFileSync(file, 'a\n'.repeat(1024) + 'x'.repeat(140_000) + '\nreviewed\r\nlast');
+      const ending = read(1026, 'reviewed\nlast', '1026\treviewed\n1027\tlast', 1027);
+      assert.deepEqual(unreadReviewLines(ending, filePath, fd), ['1-1025']);
+    } finally {
+      fs.closeSync(fd);
+    }
   } finally {
     sb.cleanup();
   }

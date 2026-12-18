@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
+import * as store from '../runtime/lib/store.mjs';
 import { makeSandbox, root as pluginRoot } from './helpers.mjs';
 
 const PROJECT_GITIGNORE = 'node_modules/\ndist/\n';
@@ -62,6 +63,22 @@ test('a symlinked .cc-plugin/jobs, trash or .gitignore is refused and its target
     assert.deepEqual(fs.readdirSync(outside).sort(), ['target-ignore', 'victim.txt']);
     assert.equal(sb.runs().length, 0);
   } finally {
+    sb.cleanup();
+  }
+});
+
+test('material writing rechecks a state directory replaced after task creation', () => {
+  const sb = makeSandbox();
+  try {
+    const id = 'task-capture';
+    store.createJobDir(sb.repo, id);
+    const outside = path.join(sb.tmp, 'moved-state');
+    fs.renameSync(sb.stateDir(), outside);
+    fs.symlinkSync(outside, sb.stateDir());
+    assert.throws(() => store.writeFileOnce(sb.repo, id, 'review-input.txt', 'patch'), /symbolic link/);
+    assert.equal(fs.existsSync(path.join(outside, 'jobs', id, 'review-input.txt')), false);
+  } finally {
+    fs.rmSync(sb.stateDir(), { force: true });
     sb.cleanup();
   }
 });

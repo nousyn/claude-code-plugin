@@ -63,9 +63,12 @@ test('2.2 retention: the 51st finished job without a process evicts the oldest',
   try {
     for (let i = 0; i < 51; i++) seed(sb.repo, i);
     assert.equal(sb.jobIds().length, 51);
+    store.writeFileOnce(sb.repo, 'seed-000', 'review-input.txt', 'staged patch');
+    assert.ok(store.getJob(sb.repo, 'seed-001'), 'legacy records need no review input');
     jobs.retention(sb.repo);
     assert.equal(sb.jobIds().length, 50);
     assert.ok(!sb.jobIds().includes('seed-000'));
+    assert.equal(fs.existsSync(sb.jobFile('seed-000', 'review-input.txt')), false);
     const trash = path.join(sb.stateDir(), 'trash');
     assert.deepEqual(fs.existsSync(trash) ? fs.readdirSync(trash).filter((n) => n.startsWith('seed-000')) : [], [], 'removeJob renames to <id>-<random>, so match by prefix');
   } finally {
@@ -320,6 +323,90 @@ test('5 status <id> never runs retention: the oldest of 51 prunable records is s
     sb.run(['status', '--json']); // the list view does prune
     assert.equal(sb.jobIds().length, 50);
   } finally {
+    sb.cleanup();
+  }
+});
+
+test('fixed review input stays inside the task and never overwrites a linked target', () => {
+  const sb = makeSandbox();
+  try {
+    const id = seed(sb.repo, 1, { kind: 'review' });
+    const material = sb.jobFile(id, 'review-input.txt');
+    const outside = path.join(sb.tmp, 'outside');
+    fs.writeFileSync(outside, 'untouched');
+    fs.symlinkSync(outside, material);
+    assert.throws(() => store.writeFileOnce(sb.repo, id, 'review-input.txt', 'replacement'));
+    assert.throws(() => store.writeFileOnce(sb.repo, id, '../../../outside', 'escape'), /Invalid task file/);
+    assert.equal(fs.readFileSync(outside, 'utf8'), 'untouched');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('streamed review material is published once and partial captures are removed', async () => {
+  const sb = makeSandbox();
+  try {
+    const id = seed(sb.repo, 1, { kind: 'review' });
+    const name = store.REVIEW_INPUT_FILE;
+    const write = (capture) => store.writeReviewInput(sb.repo, id, capture);
+    await assert.rejects(write(async (fd) => {
+      fs.writeFileSync(fd, 'partial');
+      assert.equal(fs.existsSync(sb.jobFile(id, name)), false);
+      throw new Error('capture went away');
+    }), /capture went away/);
+    assert.equal(fs.existsSync(sb.jobFile(id, name)), false);
+    assert.ok(!fs.readdirSync(store.jobDir(sb.repo, id)).some((file) => file.startsWith(name)));
+
+    await write((fd) => fs.writeFileSync(fd, 'complete'));
+    await assert.rejects(write((fd) => fs.writeFileSync(fd, 'replacement')), { code: 'EEXIST' });
+    assert.equal(store.readJobFile(sb.repo, id, name), 'complete');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('interrupted capture maintenance preserves legacy, invalid and newly registered directories', async () => {
+  const sb = makeSandbox();
+  const readdir = fs.readdirSync;
+  try {
+    const exited = spawn(process.execPath, ['-e', '']);
+    const recorder = { pid: exited.pid, lstart: null };
+    await new Promise((resolve) => exited.once('close', resolve));
+
+    const write = (id, owner = recorder) => {
+      store.createJobDir(sb.repo, id, owner);
+      fs.writeFileSync(sb.jobFile(id, store.REVIEW_INPUT_FILE), 'fixed review material');
+    };
+    write('legacy', null);
+    write('invalid');
+    fs.writeFileSync(sb.jobFile('invalid', 'review-capture.json'), 'wrong JSON');
+    write('unrelated');
+    fs.writeFileSync(sb.jobFile('unrelated', 'unrelated.txt'), 'leave this');
+    write('linked');
+    fs.unlinkSync(sb.jobFile('linked', store.REVIEW_INPUT_FILE));
+    fs.symlinkSync(sb.jobFile('legacy', store.REVIEW_INPUT_FILE), sb.jobFile('linked', store.REVIEW_INPUT_FILE));
+    write('registering');
+    write('abandoned');
+
+    const registration = store.jobDir(sb.repo, 'registering');
+    let registered = false;
+    fs.readdirSync = (dir, ...args) => {
+      const snapshot = readdir(dir, ...args);
+      if (dir === registration && !registered) {
+        // Maintenance is deciding from a listing taken before publication.
+        store.writeJobRecord(sb.repo, 'registering', { id: 'registering', kind: 'review', recorder, group: null });
+        registered = true;
+      }
+      return snapshot;
+    };
+    assert.deepEqual(store.pruneFinished(sb.repo, () => false, 0), ['abandoned']);
+    assert.ok(registered);
+    assert.equal(store.getJob(sb.repo, 'registering')?.job.kind, 'review');
+    assert.deepEqual(sb.jobIds().sort(), ['invalid', 'legacy', 'linked', 'registering', 'unrelated']);
+  } finally {
+    fs.readdirSync = readdir;
     sb.cleanup();
   }
 });

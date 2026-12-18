@@ -1,6 +1,6 @@
 # claude-code (Codex plugin)
 
-Use your local [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI from inside Codex: review local git changes, challenge a design, or hand a whole task to Claude. The commands, flags and behavior follow [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) the other way around; the skeleton follows [nousyn/kimi-code-plugin](https://github.com/nousyn/kimi-code-plugin).
+Use your local [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI from inside Codex: review local git changes, challenge a design, or bring Claude in to take over a task or help with a specific part. The commands, flags and behavior follow [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) the other way around; the skeleton follows [nousyn/kimi-code-plugin](https://github.com/nousyn/kimi-code-plugin).
 
 Zero dependencies, no build step. The repository root is the plugin root.
 
@@ -34,12 +34,21 @@ Then install `claude-code` from that marketplace in Codex.
 Arguments, as in codex-plugin-cc:
 
 - `review` and `adversarial-review`: `[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch]`; `adversarial-review` also takes focus text after the flags. `--base` wins over `--scope`.
-- `rescue`: `[--background|--wait] [--write] [--model <model>] [--effort low|medium|high|xhigh|max] [--resume|--fresh] <task>`. Control flags go before the task text; the first unrecognised `--word`, or a bare `--`, starts the task text (so `--write` after it is just text). Options that take a value are written with a space (`--scope branch`); `--scope=branch` is an error. `review` accepts only `--json --background --wait --base --scope`. Read-only runs (`review`, `adversarial-review`, `rescue` without `--write`) pass `--setting-sources user`, so the reviewed repository's own Claude settings and hooks are not loaded. Without `--write` Claude runs read-only (permission mode `plan`); with it Claude runs in `auto` mode and can edit files and run commands. If the CLI refuses `auto` the job fails and is not retried in a wider mode.
-- `status [<job-id>] [--wait] [--timeout-ms <ms>] [--all]`, `result [<job-id>]`, `cancel [<job-id>]`.
+- `rescue`: `[--background|--wait] [--write] [--model <model>] [--effort low|medium|high|xhigh|max] [--resume|--fresh] <task>`. Control flags go before the task text; the first unrecognised `--word`, or a bare `--`, starts the task text (so `--write` after it is just text). To preserve indentation and trailing newlines, pass the entire task as one argument after `--`. Multiple task arguments are joined with a space. Options that take a value are written with a space (`--scope branch`); `--scope=branch` is an error. `review` accepts only `--json --background --wait --base --scope`. Add `--write` only to authorized repairs or implementation. A writable Rescue uses Claude's `auto` mode. If the CLI rejects the selected permissions, the job fails without retrying with wider access.
+- `status [<job-id>] [--wait] [--timeout-ms <ms>] [--all] [--workspace]`, `result [<job-id>]`, `cancel [<job-id>]`.
 
-### How `review` picks its scope
+### Rescue
 
-`review` sends Claude its own prompt (ported from kimi-code-plugin), with the scope the plugin resolved written into it: for a working-tree target, the staged and unstaged changes and the untracked files, compared with no ref; for a branch target, the base ref and an instruction to compare from the fork point (`git diff <base>...HEAD`). Claude runs in `plan` mode and answers in plain text. Claude's built-in `/code-review` is not used: it could not be limited to the resolved target (measured with Claude Code 2.1.345, `docs/verification.md`, section 5.3, first measurement).
+- **Explicit handoff.** “Use Rescue to fix this parser bug and verify the fix.” Claude receives the original task, performs the work and runs the requested checks. Codex shows Claude’s answer verbatim, including any resume command.
+- **Proactive diagnosis.** “The parser still fails after those checks. I need an independent diagnosis.” Codex may give Claude the reproduction, observed failure and relevant files for a read-only investigation. Codex checks the conclusion against the evidence and delivers the result of the original task.
+
+### Review scope and mode
+
+Both reviews save the exact input to `.cc-plugin/jobs/<id>/review-input.txt` before starting Claude. A branch comparison runs from the fork point to the resolved target commit. Job details and results show both full SHAs and the base ref. A working-tree review stores staged and unstaged patches separately, and can contain untracked file contents. Symbolic links contribute only their destinations, and binary files are identified with their line-review limits. If a path, symbolic link destination or textual patch cannot be represented as UTF-8, capture reports an error. On Linux, collecting untracked files requires procfs at `/proc/self/fd`. Details and results show the capture window. During that window, concurrent edits can combine content from different times.
+
+Claude reads the saved input in segments. Supplementary source is only for interpreting those differences. The result labels review coverage as incomplete when some material could not be confirmed from successful reads and reports the missing lines or unknown extent. The workspace retains the input with the job under the same history limits.
+
+When a mode is omitted, both review skills use `review-estimate --json` to resolve the same rules and measure the change without contacting Claude or touching job history. An estimate error or empty target is relayed verbatim and ends the request before any question or launch. If the estimate call yields no usable response, the skills default to background. For a valid nonempty target, they also default to background if its size is unknown or the host cannot ask. Otherwise the host asks once about the known-size target. At most two paths and 200 lines added and deleted in total, with no binary content, are recommended for waiting. Larger changes are recommended for background execution. The launch resolves the target again and uses the previously selected mode even if automatic scope has changed.
 
 ## Companion CLI
 
@@ -47,25 +56,34 @@ The skills drive one script, which you can also run yourself from a checkout (us
 
 ```bash
 node runtime/claude-companion.mjs setup
+node runtime/claude-companion.mjs review-estimate --json --scope working-tree
 node runtime/claude-companion.mjs review --scope working-tree
 node runtime/claude-companion.mjs adversarial-review --wait look hard at error handling
 node runtime/claude-companion.mjs rescue --wait explain what this repository does
 node runtime/claude-companion.mjs resume-candidate
 node runtime/claude-companion.mjs status
+node runtime/claude-companion.mjs status --workspace --all
 node runtime/claude-companion.mjs result
 node runtime/claude-companion.mjs cancel
 ```
 
+### Background jobs
+
+- “Start a standard review in the background.” This asks only for launch. Codex returns the job ID and the commands for checking progress or fetching the result.
+- “Run an adversarial review in the background and give me the findings when it finishes.” Codex starts the review once, waits on the same ID and returns the actual result or error. The same delivery choices apply to explicit Rescue. A wait timeout can be followed by another wait on that ID.
+
+Stopping the wait leaves the job running unless you also ask Codex to cancel it.
+
 ## Jobs and state
 
 - Every review and rescue is a job stored under `<workspace root>/.cc-plugin/jobs/<id>/`. The directory ignores itself (`.cc-plugin/.gitignore` contains `*`), so `git status`, reviews and commits never see it. Each worktree has its own.
-- Jobs are tagged with `CODEX_THREAD_ID`; `status`, `result`, `cancel` and `--resume` only consider the current Codex session, while an explicit job id works for any session of the same workspace.
-- Each Claude run has its own process group, so `cancel` stops it together with everything it started. The 50 most recent finished jobs are kept.
+- Jobs are tagged with `CODEX_THREAD_ID`. By default, lists, latest results, cancellation without an ID, and Rescue resume use the current thread. Without a thread ID the default scope is the workspace.
+- Use `status --workspace` to find jobs across threads in the same worktree. It labels the thread or marks a job unmarked. Add `--all` to show all retained finished jobs. `--workspace` applies only to listing. Give an explicit ID to `status`, `result` or `cancel` to address a job from any thread in the same worktree.
 - A rescue can be resumed (`--resume`, or the question Codex asks) when its Claude session was established; its result ends with `claude --resume <session-id>`.
 
 ### Job records
 
-Job records stay until you `cancel` them or they age out under the retention rule (the 50 most recent finished jobs are kept). Codex does not load plugin hooks, so there is no cleanup when a session ends (same as the Kimi plugin). Use `status` to see leftovers and `cancel <id>` to stop them.
+`status` and `result` may record a terminal state when a process is gone. Creating a task or listing status keeps the 50 most recent terminal jobs without remaining processes. When a task ages out, its saved review input is removed along with the record. Cancellation keeps the record and attempts to stop the job’s whole process group. If processes remain, check `status` and run `cancel <id>` again. This plugin declares no hooks and has no session-end cleanup.
 
 ### Untrusted state directory
 
@@ -78,8 +96,9 @@ The state directory is treated as untrusted input, because a checked-out branch 
 
 ## Things to know
 
-- **Nested Claude uses your configuration.** `claude -p` loads your own Claude settings, including your SessionStart hooks and global plugins, so output style may differ. The read-only guarantee covers Claude's own tool calls only; hooks you installed are your code and are not restricted.
-- **Cost.** Every review or rescue spends your Claude quota (a small review is roughly $0.2-0.3 in our measurements). Reviews only run when you ask for them; `rescue` may be started proactively by Codex only for stuck repairs, independent diagnosis or substantial implementation.
+- **Read-only tools.** Both reviews and Rescue without `--write` use Claude's `plan` mode with `Read`, `Glob`, and `Grep`, plus `StructuredOutput` for adversarial review. Claude cannot use tools to run commands or tests, edit files, delegate work, or call external tools. Claude should report when those limits prevent verification. A proactive Rescue can be checked by Codex within the original task's permissions.
+- **Claude settings.** Read-only runs load user settings and exclude project and local settings and hooks. User-installed global hooks can still run, and the companion writes job records.
+- **Cost.** Every review or rescue spends your Claude quota (a small review is roughly $0.2-0.3 in our measurements). Reviews run on request. Codex can enlist Rescue for a blocked repair or investigation, independent diagnosis, a second opinion, alternatives, or implementation with a concrete benefit.
 - **Sandbox.** `claude` needs network access and access to its login credentials under `~/.claude`, and Codex's default sandbox blocks both. `setup`, `review`, `adversarial-review`, `rescue` and `cancel` therefore ask for escalated permissions up front (a sandbox cannot send signals to, or even inspect, processes started outside it); `status` and `result` need none. If the escalation is refused, the plugin reports it and never works around it. Inside the sandbox `setup` cannot tell whether you are signed in, and says so instead of reporting "not logged in".
 
 ## Development

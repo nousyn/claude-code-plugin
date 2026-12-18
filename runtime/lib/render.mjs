@@ -109,8 +109,19 @@ function statusText(v) {
   return v.hasProcess ? `${v.status} (processes still running)` : v.status;
 }
 
+export function renderTarget(target) {
+  if (!target?.label) return '';
+  if (target.headSha) return `Target: ${target.label} (merge-base ${target.mergeBase}, head ${target.headSha})`;
+  if (target.captureEndedAt) {
+    return `Target: ${target.label} (captured ${target.captureStartedAt} to ${target.captureEndedAt}; concurrent edits may combine content from different times)`;
+  }
+  return `Target: ${target.label}`;
+}
+
 function pushDetails(lines, v, { hints = false } = {}) {
   lines.push(`- ${v.id} | ${statusText(v)} | ${v.kind}${v.summary ? ` | ${v.summary}` : ''}`);
+  if (Object.hasOwn(v, 'threadId')) lines.push(`  Thread: ${cell(v.threadId) || '(unmarked)'}`);
+  if (v.target) lines.push(`  ${renderTarget(v.target)}`);
   if (v.phase) lines.push(`  Phase: ${v.phase}`);
   lines.push(`  ${v.status === 'running' ? 'Elapsed' : 'Duration'}: ${v.elapsed}`);
   if (v.reason && v.status !== 'completed') lines.push(`  Reason: ${v.reason}`);
@@ -170,11 +181,12 @@ export function renderJobStatus(v, { timedOut } = {}) {
 }
 
 // The text `result` (and a finished foreground run) shows. `v.result` is the already-rendered body.
-export function renderJobResult(v) {
+export function renderJobResult(v, { target = renderTarget(v.target) } = {}) {
   // A resumable session (a result event without an auth failure) is shown whatever the final state.
   const resume = v.sessionId ? `\nClaude session ID: ${v.sessionId}\nResume in Claude: ${v.resumeCommand}\n` : '';
   const leftover = v.hasProcess ? `\nProcesses are still running. Stop them with: cancel ${v.id}\n` : '';
-  return jobResultBody(v) + resume + leftover;
+  const prefix = v.status !== 'completed' && target ? `${target}\n\n` : '';
+  return prefix + jobResultBody(v) + resume + leftover;
 }
 
 function jobResultBody(v) {
@@ -187,7 +199,7 @@ function jobResultBody(v) {
       return lines.join('\n') + '\n';
     }
     case 'cancelled':
-      return `Job ${v.id} was cancelled.\n`;
+      return `Job ${v.id} was cancelled.\n${v.reason ? `\n${v.reason}\n` : ''}`;
     default:
       return `The outcome of job ${v.id} could not be confirmed.\n${v.reason ?? ''}`.trimEnd() + '\n';
   }

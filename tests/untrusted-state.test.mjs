@@ -97,7 +97,7 @@ test('D9 a task file that is a symlink makes the job invalid, whatever the file'
   const sb = makeSandbox();
   try {
     const outside = path.join(sb.tmp, 'outside.json');
-    for (const name of ['job.json', 'final.json', 'request.json', 'events.jsonl', 'stderr.log']) {
+    for (const name of ['job.json', 'final.json', 'request.json', 'events.jsonl', 'stderr.log', 'review-input.txt']) {
       const id = `task-${name.split('.')[0]}`;
       forge(sb, id, record(id));
       const file = path.join(sb.repo, '.cc-plugin', 'jobs', id, name);

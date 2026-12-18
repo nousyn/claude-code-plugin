@@ -15,6 +15,8 @@
 //   afterResultSleepMs  stay alive this long after emitting the result
 //   ignoreTerm    ignore SIGTERM (only SIGKILL stops it)
 //   refuseAuto    exit 1 with a message when --permission-mode auto is passed
+//   refuseTools   exit 1 when --tools is passed
+//   readChunks    simulated Read requests and results for the fixed material
 //   structured    structured_output for the result event
 //   loggedIn      for `auth status` (default true); version for --version
 // FAKE_CLAUDE_LOG: file that gets one JSON line per invocation {argv,cwd,pid,pgid}.
@@ -58,15 +60,38 @@ if (cfg.refuseAuto && mode === 'auto') {
   process.stderr.write('Error: permission mode "auto" is not available for this account\n');
   await exitAfterFlush(1);
 }
+if (cfg.refuseTools && argv.includes('--tools')) {
+  process.stderr.write("Error: unknown option '--tools'\n");
+  await exitAfterFlush(1);
+}
 if (cfg.childSleepMs) {
   const child = spawn('sleep', [String(Math.ceil(cfg.childSleepMs / 1000))], { stdio: 'ignore' });
   child.unref(); // must not keep this process alive: it exits and the child stays in the group
   if (process.env.FAKE_CLAUDE_CHILD_PIDFILE) fs.writeFileSync(process.env.FAKE_CLAUDE_CHILD_PIDFILE, String(child.pid));
 }
 
-emit({ type: 'system', subtype: 'init', session_id: sessionId });
+const tools = val('--tools')?.split(',') ?? ['Read', 'Glob', 'Grep', 'Bash', 'Edit', 'Write', 'Agent'];
+if (argv.includes('--json-schema')) tools.push('StructuredOutput');
+emit({ type: 'system', subtype: 'init', session_id: sessionId, tools });
 for (const [i, call] of (cfg.toolCalls || []).entries()) {
   emit({ type: 'assistant', session_id: sessionId, message: { role: 'assistant', content: [{ type: 'tool_use', id: `t${i}`, name: call.name, input: call.input }] } });
+}
+if (cfg.readChunks) {
+  const match = /^Read fixed review material: (".+")$/m.exec(argv.at(-1));
+  if (!match) throw new Error('Missing fixed review input in prompt');
+  const filePath = JSON.parse(match[1]);
+  const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+  for (const [i, chunk] of cfg.readChunks.entries()) {
+    const id = `read${i}`;
+    const { offset = 1, limit = lines.length, actual = limit, error = false, truncated = false, truncatedResult = false } = chunk;
+    const content = lines.slice(offset - 1, offset - 1 + actual).join('\n');
+    emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: filePath, offset, limit } }] } });
+    emit({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: error, content: error ? 'Read failed' : (truncatedResult ? 'Read result truncated' : content) }] },
+      tool_use_result: { type: 'text', file: { filePath, content, startLine: offset, numLines: truncated ? limit : Math.min(actual, lines.length - offset + 1), totalLines: lines.length } },
+    });
+  }
 }
 for (const e of cfg.events || []) emit(e);
 if (cfg.sleepMs) await sleep(cfg.sleepMs);

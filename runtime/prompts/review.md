@@ -25,14 +25,10 @@ Findings ordered by severity (critical, high, medium, low). For each finding:
 
 If you find no issues, say exactly "No issues found." and briefly state what you checked. Do not invent findings to seem thorough. Do not pad the review with style nits unless they hide a real risk.
 
-## How to obtain the changes to review
+## How to review the fixed material
 
-The scope is fixed by the target above. Gather exactly that scope yourself with read-only git commands:
+{{REVIEW_COLLECTION_GUIDANCE}}
 
 {{REVIEW_INPUT}}
 
-Read the entire diff for that scope. Read untracked new files in full, because git diff does not include them. Read only the files the target lists (for a working-tree target, the files shown by `git status`; for a branch target, the files in the branch diff), plus code you must open to judge those changes, such as direct callers, callees and related tests. Do not `cat`, glob or list unchanged files to look around.
-
-Scope rules: review only the scope above. Use other git commands only to orient yourself. Your reply must not mention, list or hint at problems outside the scope, not even to say they are out of scope or not reported. If the diff is very large (generated files, lockfiles, vendored code), say so in your summary and prioritize hand-written code.
-
-If there is nothing to review, say so and stop.
+Use source context such as direct callers, callees and tests to judge the changes. Work from the captured changes even if supplementary files have changed since capture. If the change is large, mention any limitations in your answer.

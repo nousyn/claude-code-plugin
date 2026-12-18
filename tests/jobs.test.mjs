@@ -478,3 +478,96 @@ test('7.1 a crashed job is ended at the time of its last evidence, not when some
     sb.cleanup();
   }
 });
+
+
+test('workspace status finds both threads and unmarked history, but stays in the current worktree', async () => {
+  const sb = makeSandbox();
+  try {
+    const wt2 = path.join(sb.tmp, 'wt2');
+    sb.git(['worktree', 'add', '-qb', 'other', wt2]);
+    const other = sb.run(['rescue', '--wait', '--json', 'other worktree'], { cwd: wt2, env: sb.env(A) }).json().id;
+    for (let i = 0; i < 11; i++) {
+      const id = `seed-${i}`;
+      const threadId = [A.CODEX_THREAD_ID, B.CODEX_THREAD_ID, undefined][i % 3];
+      const stamp = new Date(Date.UTC(2026, 1, 1, 0, 0, i)).toISOString();
+      store.createJobDir(sb.repo, id);
+      store.writeJobRecord(sb.repo, id, {
+        id, kind: 'review', threadId, startedAt: stamp, recorder: { pid: 999999, lstart: null }, group: null,
+      });
+      store.writeFinal(sb.repo, id, { status: 'completed', endedAt: stamp });
+    }
+    const living = bg(sb, 'cancel with remaining processes', { holdFile: hold(sb) }, B);
+    const pgid = jobOf(sb, living).group.pgid;
+    sb.run(['cancel', '--json', living], { env: sb.env({ ...A, CC_PLUGIN_TEST_KILL_FAIL_PGIDS: String(pgid) }) });
+    const list = (...flags) => sb.run(['status', '--json', ...flags], { env: sb.env(A) }).json();
+    const own = list('--all');
+    assert.equal(own.recent.length, 3);
+    assert.equal(own.withProcesses.length, 0);
+    const workspace = list('--workspace');
+    assert.equal(workspace.recent.length, 8);
+    assert.equal(workspace.withProcesses[0].id, living);
+    assert.equal(workspace.withProcesses[0].threadId, B.CODEX_THREAD_ID);
+    const all = list('--workspace', '--all');
+    assert.equal(all.recent.length, 10);
+    assert.deepEqual(new Set([all.latestFinished, ...all.recent].map((job) => job.threadId)), new Set(['thread-A', 'thread-B', null]));
+    assert.match(all.text, /Thread: thread-A/);
+    assert.match(all.text, /Thread: \(unmarked\)/);
+    assert.doesNotMatch(all.text, new RegExp(other));
+    const noThread = sb.run(['status', '--json', '--all']).json();
+    assert.deepEqual(noThread.recent.map((job) => job.id), all.recent.map((job) => job.id));
+    assert.equal(sb.run(['status', '--json', living], { env: sb.env(A) }).json().id, living);
+    assert.equal(sb.run(['result', '--json', living], { env: sb.env(A) }).json().status, 'cancelled');
+    assert.equal(sb.run(['cancel', '--json', living], { env: sb.env(A) }).status, 0);
+    assert.equal(list('--all').recent.length, 3);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('background collection stays on the original id after timeout and a newer completion', async () => {
+  const sb = makeSandbox();
+  try {
+    const release = hold(sb, 'release-original');
+    const original = bg(sb, 'original', { holdFile: release, noResult: true, exitCode: 2, stderr: 'Original job failed.' });
+    const first = sb.run(['status', '--json', original, '--wait', '--timeout-ms', '0'], { env: sb.env(A) }).json();
+    assert.deepEqual([first.id, first.status, first.timedOut], [original, 'running', true]);
+
+    const newer = sb.run(['rescue', '--json', '--wait', '--fresh', 'newer task'], { env: sb.env(A) }).json().id;
+    assert.equal(sb.run(['result', '--json'], { env: sb.env(A) }).json().id, newer);
+    const wait = sb.start(['status', '--json', original, '--wait'], { env: sb.env(A) });
+    wait.child.kill('SIGTERM');
+    assert.equal((await wait.done).signal, 'SIGTERM');
+    assert.equal(sb.run(['status', '--json', original], { env: sb.env(A) }).json().status, 'running');
+
+    fs.writeFileSync(release, '');
+    const final = sb.run(['status', '--json', original, '--wait'], { env: sb.env(A) }).json();
+    assert.deepEqual([final.id, final.status, final.timedOut], [original, 'failed', false]);
+    const result = sb.run(['result', '--json', original], { env: sb.env(A) });
+    assert.equal(result.status, 0);
+    assert.equal(result.json().status, 'failed');
+    assert.match(result.json().text, /Original job failed\./);
+    assert.equal(sb.runs().length, 2);
+    assert.equal(store.removeJob(sb.repo, original), true);
+    const missing = sb.run(['result', '--json', original], { env: sb.env(A) });
+    assert.equal(missing.status, 1);
+    assert.match(missing.json().error, new RegExp(original));
+    assert.equal(sb.run(['result', '--json', newer], { env: sb.env(A) }).json().status, 'completed');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('retrieving a cancelled result retains the recorded reason and the actual state', () => {
+  const sb = makeSandbox();
+  try {
+    const id = bg(sb, 'cancel me', { holdFile: hold(sb) });
+    assert.equal(sb.run(['cancel', '--json', id], { env: sb.env(A) }).status, 0);
+    const terminal = sb.run(['result', '--json', id], { env: sb.env(A) });
+    assert.equal(terminal.status, 0);
+    assert.equal(terminal.json().status, 'cancelled');
+    assert.match(terminal.json().text, /Cancelled by user\./);
+  } finally {
+    sb.cleanup();
+  }
+});

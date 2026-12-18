@@ -35,15 +35,15 @@ function isZombie(pid) {
   return !res.error && res.status === 0 && res.stdout.trim().startsWith('Z');
 }
 
-// 'alive' | 'gone' | 'blocked'. EPERM means the process exists but we may not touch it (another user, or a
-// host sandbox around us): it is still there, so it is never "gone" and never "not ours".
+// 'alive' | 'gone' | 'blocked'. Only ESRCH confirms that a valid PID is gone. Permission errors and
+// other inconclusive probes count as blocked.
 export function probePid(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return 'gone';
   try {
     sysKill(pid, 0);
     return 'alive';
   } catch (err) {
-    return err.code === 'EPERM' ? 'blocked' : 'gone';
+    return err.code === 'ESRCH' ? 'gone' : 'blocked';
   }
 }
 
@@ -57,14 +57,21 @@ export function describeProcess(pid) {
   return { pid, lstart: startTime(pid) };
 }
 
+function recorderPidReused(rec) {
+  if (rec.lstart == null) return false;
+  const t = startTime(rec.pid);
+  return t !== null && t !== rec.lstart;
+}
+
+// A probe denied by the host or an unreadable start time cannot prove that a writer exited.
+export function recorderExited(rec) {
+  const state = probePid(rec.pid);
+  return state === 'gone' || (state === 'alive' && recorderPidReused(rec));
+}
+
 // The process that is responsible for writing the final state is still the same process.
 export function recorderAlive(rec) {
-  if (!rec || !pidExists(rec.pid)) return false;
-  const t = startTime(rec.pid);
-  // The pid exists but its start time cannot be read or was never recorded: not confirmed dead, so
-  // callers must not run fallback judgment against a recorder that may still write the real result.
-  if (t === null || rec.lstart == null) return true;
-  return t === rec.lstart;
+  return Boolean(rec && pidExists(rec.pid) && !recorderPidReused(rec));
 }
 
 // Does this process group belong to the recorded task? Same as the reference projects, plus pid-reuse

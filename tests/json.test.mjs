@@ -107,3 +107,75 @@ test('7.4 a --json inside free text is task text, not a control flag', () => {
     sb.cleanup();
   }
 });
+
+
+test('review-estimate parse errors and empty targets are JSON and never start a job', () => {
+  const sb = makeSandbox();
+  try {
+    for (const args of [['--scope=branch'], ['--wait'], ['--scope'], ['extra']]) {
+      const result = sb.run(['review-estimate', '--json', ...args]);
+      assert.equal(result.status, 1);
+      assert.equal(result.stderr, '');
+      assert.equal(typeof result.json().error, 'string');
+    }
+    const empty = sb.run(['review-estimate', '--json', '--base', 'main']);
+    assert.equal(empty.status, 0);
+    assert.equal(empty.stderr, '');
+    assert.equal(empty.json().status, 'empty');
+    assert.deepEqual(sb.calls(), []);
+    assert.deepEqual(sb.jobIds(), []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('workspace is strictly a status list option and fails as one JSON object when misused', () => {
+  const sb = makeSandbox();
+  try {
+    const invalid = [
+      ['status', '--workspace', 'any-id'],
+      ['status', '--workspace', '--wait'],
+      ['status', '--workspace', '--timeout-ms', '0'],
+      ['result', '--workspace'],
+      ['cancel', '--workspace'],
+    ];
+    for (const [kind, ...args] of invalid) {
+      const result = sb.run([kind, '--json', ...args]);
+      assert.equal(result.status, 1);
+      assert.equal(result.stderr, '');
+      assert.match(result.json().error, /--workspace/);
+    }
+    const good = sb.run(['status', '--json', '--workspace', '--all']);
+    assert.equal(good.status, 0);
+    assert.deepEqual(good.json().recent, []);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('background review with an empty target or startup error supplies no id for polling', () => {
+  const sb = makeSandbox({ withClaude: false });
+  try {
+    for (const kind of ['review', 'adversarial-review']) {
+      const run = (...args) => sb.run([kind, '--json', '--background', ...args], { env: sb.bareEnv() });
+      const empty = run('--base', 'main');
+      assert.equal(empty.status, 0);
+      assert.equal(empty.json().status, 'empty');
+      assert.equal(empty.json().id, undefined);
+      const badRef = run('--base', 'absent');
+      assert.equal(badRef.status, 1);
+      assert.match(badRef.json().error, /does not exist/);
+      assert.equal(badRef.json().id, undefined);
+      sb.write('change', 'review data');
+      const missingCli = run('--scope', 'working-tree');
+      assert.equal(missingCli.status, 1);
+      assert.match(missingCli.json().error, /not found on PATH/);
+      assert.equal(missingCli.json().id, undefined);
+    }
+    assert.deepEqual(sb.jobIds(), []);
+  } finally {
+    sb.cleanup();
+  }
+});

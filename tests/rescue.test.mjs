@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { resumeState } from '../runtime/lib/jobs.mjs';
+import * as store from '../runtime/lib/store.mjs';
 import { isAlive, makeSandbox, waitFor } from './helpers.mjs';
 
 const flagValue = (argv, flag) => argv[argv.indexOf(flag) + 1];
@@ -38,6 +40,19 @@ test('6.1 control flags come first; option-like words in the task stay in the ta
   }
 });
 
+test('nonblank multiline rescue text reaches Claude unchanged', () => {
+  const sb = makeSandbox();
+  try {
+    const task = '  first line\n    --write is part of the task\n\n';
+    assert.equal(rescue(sb, ['--wait', '--', task]).out.status, 'completed');
+    const argv = sb.runs()[0].argv;
+    assert.equal(flagValue(argv, '--permission-mode'), 'plan');
+    assert.equal(argv.at(-1), task);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test('6.1 model and effort are only passed when given; --write selects auto mode', () => {
   const sb = makeSandbox();
   try {
@@ -67,7 +82,7 @@ test('6.1 invalid effort and conflicting or missing arguments never start claude
     assert.match(out.error, /only one/);
     ({ r, out } = rescue(sb, ['--resume-job', 'x', '--resume', 'task']));
     assert.match(out.error, /only one/);
-    for (const flags of [[], ['--fresh'], ['--background'], ['--wait', '--write']]) {
+    for (const flags of [[], ['--fresh'], ['--background'], ['--wait', '--write'], ['--', '  \t\n']]) {
       ({ r, out } = rescue(sb, flags));
       assert.notEqual(r.status, 0, flags.join(' '));
       assert.match(out.error, /No task text/);
@@ -116,6 +131,13 @@ test('6.2 --resume continues the newest resumable session, default prompt withou
     assert.equal(argv.at(-1), 'Continue the previous task from where you left off.');
     assert.equal(sb.readJob(second.id, 'job.json').resumedFrom, first.id);
 
+    const beforeBlankResume = sb.runs().length;
+    const blankResume = rescue(sb, ['--resume', '--', '  \t\n']).out;
+    assert.equal(blankResume.status, 'completed');
+    const runs = sb.runs();
+    assert.equal(runs.length, beforeBlankResume + 1);
+    assert.equal(runs.at(-1).argv.at(-1), 'Continue the previous task from where you left off.');
+
     rescue(sb, ['--resume', 'apply fix one']);
     assert.equal(sb.runs().at(-1).argv.at(-1), 'apply fix one');
   } finally {
@@ -143,6 +165,10 @@ test('6.2 --resume-job: needs task text, never re-picks, rejects unresumable job
     const t2 = rescue(sb, ['--fresh', 'two']).out; // newer than t1
     let { r, out } = rescue(sb, ['--resume-job', t1.id]);
     assert.match(out.error, /requires task text/);
+    ({ r, out } = rescue(sb, ['--resume-job', t1.id, '--', '  \t\n']));
+    assert.notEqual(r.status, 0);
+    assert.match(out.error, /requires task text/);
+    assert.equal(sb.runs().length, 2);
     ({ out } = rescue(sb, ['--resume-job', t1.id, 'continue one']));
     assert.equal(out.status, 'completed');
     const argv = sb.runs().at(-1).argv;
@@ -322,9 +348,11 @@ test('6.2 write permission is decided again on every resume', () => {
     const upgraded = rescue(sb, ['--resume', '--write', 'now edit']).out;
     assert.equal(flagValue(sb.runs().at(-1).argv, '--permission-mode'), 'auto');
     assert.equal(sb.readJob(upgraded.id, 'job.json').write, true);
+    assert.ok(!sb.runs().at(-1).argv.includes('--tools'));
     const downgraded = rescue(sb, ['--resume', 'just look']).out;
     assert.equal(flagValue(sb.runs().at(-1).argv, '--permission-mode'), 'plan');
     assert.equal(sb.readJob(downgraded.id, 'job.json').write, false);
+    assert.equal(flagValue(sb.runs().at(-1).argv, '--tools'), 'Read,Glob,Grep');
   } finally {
     sb.cleanup();
   }
@@ -454,6 +482,71 @@ test('F181 an empty --resume-job value is an error, not "not passed"', () => {
     assert.equal(sb.runs().length, 0, 'claude was never called');
     assert.deepEqual(sb.jobIds(), [], 'no job was created');
   } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('an internal resume id from another thread is refused even after workspace discovery', () => {
+  const sb = makeSandbox();
+  try {
+    const own = rescue(sb, ['own session']).out;
+    const B = { CODEX_THREAD_ID: 'thread-B' };
+    const other = rescue(sb, ['other session'], {}, B).out;
+    assert.equal(sb.run(['result', '--json', other.id], { env: sb.env(A) }).json().id, other.id);
+    const crossThread = rescue(sb, ['--resume-job', other.id, 'continue'], {}, A);
+    assert.equal(crossThread.r.status, 1);
+    assert.match(crossThread.out.error, /cannot be resumed/);
+    assert.equal(sb.runs().length, 2, 'no silent fall back to the session’s own candidate');
+    assert.equal(candidate(sb).id, own.id);
+    const noThread = rescue(sb, ['--resume-job', other.id, 'continue'], {}, { CODEX_THREAD_ID: '' });
+    assert.equal(noThread.out.status, 'completed');
+    assert.equal(flagValue(sb.runs().at(-1).argv, '--resume'), sessionOf(sb, other.id));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+
+test('resume candidate reads only the needed history, or only the specified id', () => {
+  const sb = makeSandbox();
+  const open = fs.openSync;
+  const reads = [];
+  try {
+    const ids = Array.from({ length: 50 }, (_, index) => {
+      const id = `task-history-${index}`;
+      const stamp = new Date(Date.UTC(2026, 1, 1, 0, 0, index)).toISOString();
+      store.createJobDir(sb.repo, id);
+      store.writeJobRecord(sb.repo, id, { id, kind: 'rescue', startedAt: stamp, recorder: { pid: 999999, lstart: null }, group: null, threadId: A.CODEX_THREAD_ID });
+      store.writeFinal(sb.repo, id, { status: 'completed', endedAt: stamp });
+      fs.appendFileSync(sb.jobFile(id, 'events.jsonl'), JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: id }) + '\n');
+      return id;
+    });
+    fs.openSync = function (file, ...args) {
+      if (String(file).endsWith('/events.jsonl') && (args[0] & fs.constants.O_NOFOLLOW)) reads.push(path.basename(path.dirname(file)));
+      return open.call(this, file, ...args);
+    };
+    assert.equal(resumeState(sb.repo, A.CODEX_THREAD_ID).candidate.id, ids.at(-1));
+    assert.deepEqual(reads.splice(0), [ids.at(-1)], 'one event log read from 50 resumable jobs');
+    assert.equal(resumeState(sb.repo, A.CODEX_THREAD_ID, ids[0]).candidate.id, ids[0]);
+    assert.deepEqual(reads.splice(0), [ids[0]]);
+    assert.equal(resumeState(sb.repo, 'other', ids[0]).candidate, null);
+    assert.deepEqual(reads, []);
+
+    fs.writeFileSync(sb.jobFile(ids.at(-1), 'events.jsonl'), '');
+    assert.equal(resumeState(sb.repo, A.CODEX_THREAD_ID).candidate.id, ids.at(-2));
+    assert.deepEqual(reads.splice(0), [ids.at(-1), ids.at(-2)]);
+    for (const id of ids) fs.writeFileSync(sb.jobFile(id, 'events.jsonl'), '');
+    assert.equal(resumeState(sb.repo, A.CODEX_THREAD_ID).candidate, null);
+    assert.deepEqual(reads.splice(0), [...ids].reverse());
+
+    const live = rescue(sb, ['--background', 'busy'], { holdFile: path.join(sb.tmp, 'hold') }).out;
+    const state = resumeState(sb.repo, A.CODEX_THREAD_ID, ids[0]);
+    assert.equal(state.candidate, null);
+    assert.deepEqual(state.busy.map((record) => record.id), [live.id]);
+    assert.deepEqual(reads, []);
+  } finally {
+    fs.openSync = open;
     sb.cleanup();
   }
 });

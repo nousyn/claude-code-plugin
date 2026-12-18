@@ -10,9 +10,11 @@ import path from 'node:path';
 
 import { spawnSync } from 'node:child_process';
 
-import { sleepSync } from './proc.mjs';
+import { recorderExited, sleepSync } from './proc.mjs';
 
 export const MAX_FINISHED_JOBS = 50;
+export const REVIEW_INPUT_FILE = 'review-input.txt';
+const REVIEW_CAPTURE_FILE = 'review-capture.json';
 
 export const stateDir = (root) => path.join(root, '.cc-plugin');
 export const jobsDir = (root) => path.join(stateDir(root), 'jobs');
@@ -103,15 +105,45 @@ export function ensureState(root) {
 }
 
 // The only place that creates a task directory (non-recursive on purpose).
-export function createJobDir(root, id) {
+export function createJobDir(root, id, captureRecorder) {
   ensureState(root);
   fs.mkdirSync(jobDir(root, id));
+  if (captureRecorder) {
+    fs.writeFileSync(jobFile(root, id, REVIEW_CAPTURE_FILE), JSON.stringify({ id, recorder: captureRecorder }) + '\n', { flag: 'wx' });
+  }
 }
 
 // Never creates directories: throws ENOENT when the job was deleted.
 export function writeFileOnce(root, id, name, data) {
+  if (!isValidId(id) || !TASK_FILES.includes(name)) throw new Error('Invalid task file path.');
+  guardState(root);
   assertJobDir(root, id);
   fs.writeFileSync(jobFile(root, id, name), data, { flag: 'wx' }); // wx never follows a link at the target
+}
+
+// Keep partial captures private and publish the material with the same write-once guarantee.
+export async function writeReviewInput(root, id, capture) {
+  if (!isValidId(id)) throw new Error('Invalid task file path.');
+  guardState(root);
+  assertJobDir(root, id);
+  const file = jobFile(root, id, REVIEW_INPUT_FILE);
+  const tmp = `${file}.tmp-${process.pid}-${rnd()}`;
+  const fd = fs.openSync(tmp, 'ax');
+  const opened = fs.fstatSync(fd);
+  const stillOwned = () => {
+    const named = lstatOrNull(tmp);
+    return named?.isFile() && named.dev === opened.dev && named.ino === opened.ino;
+  };
+  try {
+    await capture(fd);
+    guardState(root);
+    assertJobDir(root, id);
+    if (!stillOwned()) throw new Error('Temporary review material was removed or replaced.');
+    fs.linkSync(tmp, file);
+  } finally {
+    fs.closeSync(fd);
+    if (stillOwned()) fs.rmSync(tmp, { force: true });
+  }
 }
 
 // job.json: written exactly once by the launcher (temp file + rename).
@@ -138,7 +170,7 @@ function assertJobDir(root, id) {
 
 // Reads never follow links: the task directory must be a real directory and the file is opened with
 // O_NOFOLLOW and must be a regular file. Anything else reads as "not there" (null).
-export function readJobFile(root, id, name) {
+export function withJobFile(root, id, name, read) {
   if (!isRealDir(jobDir(root, id))) return null;
   let fd;
   try {
@@ -147,12 +179,16 @@ export function readJobFile(root, id, name) {
     return null;
   }
   try {
-    return fs.fstatSync(fd).isFile() ? fs.readFileSync(fd, 'utf8') : null;
+    return fs.fstatSync(fd).isFile() ? read(fd) : null;
   } catch {
     return null;
   } finally {
     fs.closeSync(fd);
   }
+}
+
+export function readJobFile(root, id, name) {
+  return withJobFile(root, id, name, (fd) => fs.readFileSync(fd, 'utf8'));
 }
 
 function readJson(root, id, name) {
@@ -214,7 +250,7 @@ export function writeFinal(root, id, final) {
 
 const KINDS = new Set(['review', 'adversarial-review', 'rescue']);
 const FINAL_STATES = new Set(['completed', 'failed', 'cancelled', 'unknown']);
-const TASK_FILES = ['job.json', 'final.json', 'request.json', 'events.jsonl', 'stderr.log'];
+const TASK_FILES = ['job.json', 'final.json', 'request.json', 'events.jsonl', 'stderr.log', REVIEW_INPUT_FILE, REVIEW_CAPTURE_FILE];
 // null: the start time could not be read when the job was recorded (a sandbox may forbid ps)
 const lstartOk = (v) => v === null || (typeof v === 'string' && v.trim() !== '');
 const pidOk = (v) => Number.isInteger(v) && v > 1;
@@ -270,19 +306,21 @@ function scan(root) {
   try {
     names = fs.readdirSync(jobsDir(root));
   } catch (err) {
-    if (err.code === 'ENOENT') return { valid: [], invalid: [] };
+    if (err.code === 'ENOENT') return { valid: [], invalid: [], unregistered: [] };
     throw err; // an unreadable jobs directory is an error, not "no jobs"
   }
   const valid = [];
   const invalid = [];
+  const unregistered = [];
   for (const id of names) {
     if (!isValidId(id)) continue;
     const one = loadOne(root, id);
     if (one.rec) valid.push(one.rec);
     else if (one.invalid) invalid.push({ id, reason: one.invalid });
+    else unregistered.push(id);
   }
   valid.sort((a, b) => (a.job.startedAt < b.job.startedAt ? 1 : a.job.startedAt > b.job.startedAt ? -1 : 0));
-  return { valid, invalid };
+  return { valid, invalid, unregistered };
 }
 
 // Valid records only: invalid ones never take part in cancel, cleanup, retention or resume.
@@ -303,10 +341,11 @@ export function invalidReason(root, id) {
 }
 
 // Atomic delete: rename out of the way first, so late writers fail with ENOENT.
-export function removeJob(root, id) {
+export function removeJob(root, id, canRemove) {
   guardState(root);
   fs.mkdirSync(trashDir(root), { recursive: true });
   const dest = path.join(trashDir(root), `${id}-${rnd()}`);
+  if (canRemove && !canRemove()) return false;
   try {
     fs.renameSync(jobDir(root, id), dest);
   } catch (err) {
@@ -317,13 +356,41 @@ export function removeJob(root, id) {
   return true;
 }
 
+function captureOnly(root, id, pid) {
+  const dir = jobDir(root, id);
+  let names;
+  try {
+    if (!isRealDir(dir)) return false;
+    names = fs.readdirSync(dir);
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return false;
+    throw err;
+  }
+  const temporary = new RegExp(`^review-input\\.txt\\.tmp-${pid}-[0-9a-f]{8}$`);
+  const captureFiles = names.includes(REVIEW_CAPTURE_FILE) && names.every((name) =>
+    (name === REVIEW_CAPTURE_FILE || name === REVIEW_INPUT_FILE || temporary.test(name))
+      && lstatOrNull(path.join(dir, name))?.isFile());
+  // A request or logs indicate a possible handoff. For a capture-only directory the old recorder
+  // cannot write again, but it could have registered the job just before the liveness check.
+  return captureFiles && !lstatOrNull(jobFile(root, id, 'job.json'));
+}
+
+function pruneInterruptedCapture(root, id) {
+  const capture = readJson(root, id, REVIEW_CAPTURE_FILE);
+  const recorder = capture?.recorder;
+  if (capture?.id !== id || !pidOk(recorder?.pid) || !lstartOk(recorder.lstart) || !recorderExited(recorder)) return false;
+  return removeJob(root, id, () => captureOnly(root, id, recorder.pid));
+}
+
 // Keep the newest MAX_FINISHED_JOBS jobs that have a final state and no process.
-// `hasProcess(rec)` is injected so this module stays free of process logic.
+// `hasProcess(rec)` checks the worker group for registered jobs.
 export function pruneFinished(root, hasProcess, keep = MAX_FINISHED_JOBS) {
-  const finished = listJobs(root).filter((r) => r.final && !hasProcess(r));
+  const { valid, unregistered } = scan(root);
+  const finished = valid.filter((r) => r.final && !hasProcess(r));
   finished.sort((a, b) => (a.final.endedAt < b.final.endedAt ? 1 : a.final.endedAt > b.final.endedAt ? -1 : 0));
   const removed = [];
   for (const rec of finished.slice(keep)) if (removeJob(root, rec.id)) removed.push(rec.id);
+  for (const id of unregistered) if (pruneInterruptedCapture(root, id)) removed.push(id);
   return removed;
 }
 

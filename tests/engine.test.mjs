@@ -28,7 +28,8 @@ test('3.1 the fake claude is picked up through PATH', () => {
 test('3.2 argv construction for each combination, unset options are absent', () => {
   const base = { prompt: 'do it', permissionMode: 'plan' };
   assert.deepEqual(buildClaudeArgs({ ...base, sessionId: 'S1' }), [
-    '-p', '--output-format', 'stream-json', '--verbose', '--session-id', 'S1', '--permission-mode', 'plan', '--setting-sources', 'user', '--', 'do it',
+    '-p', '--output-format', 'stream-json', '--verbose', '--session-id', 'S1', '--permission-mode', 'plan', '--setting-sources', 'user',
+    '--tools', 'Read,Glob,Grep', '--strict-mcp-config', '--disable-slash-commands', '--permission-prompts', 'none', '--', 'do it',
   ]);
   const resumed = buildClaudeArgs({ ...base, permissionMode: 'auto', resumeId: 'R1', sessionId: 'ignored', model: 'haiku', effort: 'low' });
   assert.deepEqual(resumed, [
@@ -50,6 +51,64 @@ test('3.2 argv construction for each combination, unset options are absent', () 
   const plain = buildClaudeArgs({ ...base, sessionId: 'S3' });
   for (const flag of ['--model', '--effort', '--json-schema', '--resume']) assert.ok(!plain.includes(flag), flag);
   assert.deepEqual(buildClaudeArgs({ prompt: '--looks-like-a-flag', permissionMode: 'plan', sessionId: 'S4' }).slice(-2), ['--', '--looks-like-a-flag']);
+});
+
+test('all read-only companion entry points send the limited tool set to the CLI', () => {
+  const sb = makeSandbox();
+  try {
+    sb.write('change', 'review data');
+    for (const kind of ['review', 'adversarial-review', 'rescue']) {
+      const args = [kind, '--json', '--wait', ...(kind === 'rescue' ? ['diagnose'] : [])];
+      const run = sb.run(args);
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      const id = run.json().id;
+      const [init] = parseEvents(fs.readFileSync(sb.jobFile(id, 'events.jsonl'), 'utf8'));
+      assert.deepEqual(init.tools, ['Read', 'Glob', 'Grep', ...(kind === 'adversarial-review' ? ['StructuredOutput'] : [])]);
+      const argv = sb.runs().at(-1).argv;
+      assert.ok(argv.includes('--strict-mcp-config'));
+      assert.ok(argv.includes('--disable-slash-commands'));
+      assert.equal(argv[argv.indexOf('--permission-prompts') + 1], 'none');
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('a CLI rejecting the read-only options is never retried with wider tools', () => {
+  const sb = makeSandbox();
+  try {
+    const r = sb.run(['rescue', '--json', 'diagnose'], { env: sb.env({ fake: { refuseTools: true } }) });
+    assert.equal(r.status, 1);
+    assert.match(r.json().reason, /unknown option '--tools'/);
+    assert.equal(sb.runs().length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('one Claude version preflight per actual start, none for empty review and estimation', () => {
+  const sb = makeSandbox();
+  try {
+    const checked = () => sb.calls().filter((call) => call.argv[0] === '--version').length;
+    assert.equal(sb.run(['review', '--json', '--base', 'main']).json().status, 'empty');
+    assert.equal(sb.run(['review-estimate', '--json', '--base', 'main']).json().status, 'empty');
+    assert.equal(checked(), 0);
+    sb.write('change', 'review data');
+    assert.equal(sb.run(['review-estimate', '--json']).json().status, 'ready');
+    assert.equal(checked(), 0);
+    assert.equal(sb.run(['review', '--json', '--wait']).json().status, 'completed');
+    assert.equal(checked(), 1);
+    assert.equal(sb.run(['adversarial-review', '--json', '--wait']).json().status, 'completed');
+    assert.equal(checked(), 2);
+    assert.equal(sb.run(['rescue', '--json', 'investigate']).json().status, 'completed');
+    assert.equal(checked(), 3);
+    assert.equal(sb.run(['rescue', '--json', '--resume']).json().status, 'completed');
+    assert.equal(checked(), 4);
+    assert.equal(sb.run(['rescue', '--json', '--write']).status, 1);
+    assert.equal(checked(), 4);
+  } finally {
+    sb.cleanup();
+  }
 });
 
 // --- 3.3 foreground -------------------------------------------------------------

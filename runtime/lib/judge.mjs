@@ -1,23 +1,152 @@
 // Pure functions over Claude's stream-json events: result lookup, status mapping (design D4),
 // and progress lines. Events are NOT assumed to end with the result event.
 
+import fs from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
+
+function parseEvent(line) {
+  const text = line.trim();
+  if (!text.startsWith('{')) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null; // truncated or non-JSON line
+  }
+}
+
 export function parseEvents(text) {
-  const events = [];
-  for (const line of String(text || '').split('\n')) {
-    const t = line.trim();
-    if (!t.startsWith('{')) continue;
-    try {
-      events.push(JSON.parse(t));
-    } catch {
-      // truncated or non-JSON line: skip
+  return String(text || '').split('\n').map(parseEvent).filter(Boolean);
+}
+
+function* fileChunks(fd, position = 0) {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  for (;;) {
+    const length = fs.readSync(fd, buffer, 0, buffer.length, position);
+    if (length === 0) return;
+    yield buffer.subarray(0, length);
+    position += length;
+  }
+}
+
+export function* readEvents(fd) {
+  const decoder = new StringDecoder('utf8');
+  let partial = '';
+  for (const bytes of fileChunks(fd)) {
+    const lines = (partial + decoder.write(bytes)).split('\n');
+    partial = lines.pop();
+    for (const line of lines) {
+      const event = parseEvent(line);
+      if (event) yield event;
     }
   }
-  return events;
+  const event = parseEvent(partial + decoder.end());
+  if (event) yield event;
 }
 
 export function resultEvent(events) {
   for (let i = events.length - 1; i >= 0; i--) if (events[i] && events[i].type === 'result') return events[i];
   return null;
+}
+
+function readResultMatches(result, returned, actual, startLine) {
+  const text = typeof result === 'string' ? result : result?.[0]?.text;
+  if (text === returned) return true;
+  if (typeof text !== 'string') return false;
+  const numbered = text.split(/\r?\n/);
+  return actual.every((line, i) => {
+    const match = /^\s*(\d+)(?:→|\t)([\s\S]*)$/.exec(numbered[i]);
+    return match && Number(match[1]) === startLine + i && match[2] === line;
+  });
+}
+
+const LINE_STRIDE = 1024;
+
+function indexReviewInput(fd) {
+  const offsets = [0];
+  let position = 0;
+  let breaks = 0;
+  let endsWithLF = false;
+  for (const chunk of fileChunks(fd)) {
+    for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) {
+      if (++breaks % LINE_STRIDE === 0) offsets.push(position + i + 1);
+    }
+    position += chunk.length;
+    endsWithLF = chunk.at(-1) === 10;
+  }
+  return { offsets, lineCount: breaks + Number(!endsWithLF), endsWithLF };
+}
+
+function materialMatches(fd, offsets, start, actual, returned) {
+  // The expected text bounds how much of a claimed window can match, including CRLF separators.
+  const bytes = Buffer.allocUnsafe(Buffer.byteLength(returned) + actual.length + 1);
+  const checkpoint = Math.floor((start - 1) / LINE_STRIDE);
+  const end = start + actual.length - 1;
+  let line = 1 + checkpoint * LINE_STRIDE;
+  let size = 0;
+  function append(chunk, from, to) {
+    if (size + to - from > bytes.length) return false;
+    size += chunk.copy(bytes, size, from, to);
+    return true;
+  }
+  scan: for (const chunk of fileChunks(fd, offsets[checkpoint])) {
+    let from = 0;
+    for (let nl = chunk.indexOf(10); nl !== -1; nl = chunk.indexOf(10, from)) {
+      if (line >= start && !append(chunk, from, nl + 1)) return false;
+      if (line++ === end) break scan;
+      from = nl + 1;
+    }
+    if (line >= start && !append(chunk, from, chunk.length)) return false;
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size));
+  } catch {
+    return false;
+  }
+  const lines = text.split(/\r?\n/);
+  if (lines.length === actual.length + 1 && lines.at(-1) === '') lines.pop();
+  return lines.length === actual.length && lines.every((text, i) => text === actual[i]);
+}
+
+// Null means no trustworthy read evidence. Read only the recorded windows from disk and compare
+// their actual contents rather than trusting requested offsets or a successful verdict.
+export function unreadReviewLines(events, filePath, fd) {
+  const readIds = new Set();
+  const covered = [];
+  let index;
+  for (const event of events) {
+    const content = event?.message?.content;
+    if (!Array.isArray(content)) continue;
+    if (event.type === 'assistant') {
+      for (const block of content) {
+        if (block?.type === 'tool_use' && block.name === 'Read' && block.input?.file_path === filePath) readIds.add(block.id);
+      }
+    }
+    const read = event.type === 'user' && event.tool_use_result;
+    if (read?.type !== 'text' || read.file?.filePath !== filePath) continue;
+    const result = content.find((block) => block?.type === 'tool_result' && !block.is_error && readIds.has(block.tool_use_id));
+    if (!result) continue;
+    const { startLine, numLines, totalLines, content: returned } = read.file;
+    if (!Number.isInteger(startLine) || startLine < 1 || !Number.isInteger(numLines) || numLines < 1 || typeof returned !== 'string') continue;
+    const actual = returned.split(/\r?\n/);
+    if (actual.length === numLines + 1 && actual.at(-1) === '') actual.pop();
+    if (actual.length !== numLines || !readResultMatches(result.content, returned, actual, startLine)) continue;
+    index ??= indexReviewInput(fd);
+    const { offsets, lineCount, endsWithLF } = index;
+    const end = startLine + numLines - 1;
+    if ((totalLines !== lineCount && totalLines !== lineCount + Number(endsWithLF)) || end > totalLines) continue;
+    if (materialMatches(fd, offsets, startLine, actual, returned)) covered.push([startLine, Math.min(end, lineCount)]);
+  }
+  if (!covered.length) return null;
+  const gaps = [];
+  const gap = (start, end) => start === end ? String(start) : `${start}-${end}`;
+  let next = 1;
+  for (const [start, end] of covered.sort((a, b) => a[0] - b[0])) {
+    if (next < start) gaps.push(gap(next, start - 1));
+    next = Math.max(next, end + 1);
+  }
+  if (next <= index.lineCount) gaps.push(gap(next, index.lineCount));
+  return gaps;
 }
 
 // Real CLI (2.1.345), logged out: result has is_error:true, subtype:"success",

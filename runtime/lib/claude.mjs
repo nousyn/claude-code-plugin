@@ -15,7 +15,15 @@ export function buildClaudeArgs({ prompt, sessionId, resumeId, permissionMode, m
   args.push('--permission-mode', permissionMode);
   // `-p` skips the trust check and would load the reviewed repository's own settings (and hooks):
   // every read-only run ignores them. Decided by the mode of this very call, so resumes re-evaluate it.
-  if (permissionMode === 'plan') args.push('--setting-sources', 'user');
+  if (permissionMode === 'plan') {
+    args.push(
+      '--setting-sources', 'user',
+      '--tools', 'Read,Glob,Grep',
+      '--strict-mcp-config',
+      '--disable-slash-commands',
+      '--permission-prompts', 'none',
+    );
+  }
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
   if (jsonSchema) args.push('--json-schema', jsonSchema);
@@ -76,7 +84,7 @@ export async function runForeground(root, job, args) {
   const run = await spawnAsync(bin('claude', 'claude'), args, { cwd: root, detached: true, stdio: ['ignore', out, err] });
   fs.closeSync(out);
   fs.closeSync(err);
-  const recorder = describeProcess(process.pid);
+  const recorder = job.recorder ?? describeProcess(process.pid);
   if (run.error) {
     store.writeJobRecord(root, id, { ...job, recorder, group: null });
     return finish(root, id, { spawnError: run.error });
@@ -119,7 +127,7 @@ export async function launchBackground(root, job, args, selfScript) {
     stdio: 'ignore',
   });
   if (worker.error) {
-    store.writeJobRecord(root, id, { ...job, recorder: describeProcess(process.pid), group: null });
+    store.writeJobRecord(root, id, { ...job, recorder: job.recorder ?? describeProcess(process.pid), group: null });
     return finish(root, id, { spawnError: worker.error });
   }
   worker.child.unref();

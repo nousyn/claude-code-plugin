@@ -1,6 +1,6 @@
 // Job state logic shared by every command (design D7): one `inspect`, cancel, resume lookup.
 import { groupState, killGroup, recorderAlive, recorderBlocked } from './proc.mjs';
-import { judge, parseEvents, resultEvent, sessionEstablished } from './judge.mjs';
+import { judge, readEvents, resultEvent, sessionEstablished, unreadReviewLines } from './judge.mjs';
 import * as store from './store.mjs';
 
 export const nowIso = () => new Date().toISOString();
@@ -9,7 +9,20 @@ export function makeFinal(verdict, extra = {}) {
   return { ...verdict, endedAt: nowIso(), ...extra };
 }
 
-export const eventsOf = (root, id) => parseEvents(store.readText(root, id, 'events.jsonl'));
+const EVENT_LOG = 'events.jsonl';
+
+export function eventsOf(root, id) {
+  return store.withJobFile(root, id, EVENT_LOG, (fd) =>
+    // Status and verdicts need the event's presence, but not the potentially large Read response.
+    Array.from(readEvents(fd), (event) => event.type === 'user' ? { type: 'user' } : event)) ?? [];
+}
+
+export function reviewGaps(root, id) {
+  const material = store.REVIEW_INPUT_FILE;
+  return store.withJobFile(root, id, EVENT_LOG, (events) =>
+    store.withJobFile(root, id, material, (fd) =>
+      unreadReviewLines(readEvents(events), store.jobFile(root, id, material), fd)));
+}
 
 // status: running | completed | failed | cancelled | unknown. `hasProcess` is independent:
 // it says the task's process group still has live members that belong to it.
@@ -105,14 +118,18 @@ const endedKey = (r) => `${r.final.endedAt}|${r.job.startedAt}`;
 
 // Rescue jobs of this session in this workspace: busy (running or still has processes)
 // blocks resuming; otherwise the newest-finished resumable one is the candidate.
-export function resumeState(root, threadId = process.env.CODEX_THREAD_ID) {
-  const rescues = inspectAll(root, store.forSession(store.listJobs(root), threadId)).filter((r) => r.job.kind === 'rescue');
+export function resumeState(root, threadId = process.env.CODEX_THREAD_ID, id = null) {
+  const records = store.forSession(store.listJobs(root), threadId).filter((r) => r.job.kind === 'rescue');
+  const rescues = inspectAll(root, records);
   const busy = rescues.filter(isActive);
   if (busy.length) return { busy, candidate: null };
-  const candidates = rescues
-    .map((r) => ({ r, sessionId: resumableSession(root, r) }))
-    .filter((c) => c.sessionId)
-    .sort((a, b) => (endedKey(a.r) < endedKey(b.r) ? 1 : -1));
-  const best = candidates[0];
-  return { busy: [], candidate: best ? { id: best.r.id, sessionId: best.sessionId, job: best.r.job, final: best.r.final } : null };
+
+  const candidates = id === null
+    ? rescues.sort((a, b) => endedKey(b).localeCompare(endedKey(a)))
+    : rescues.filter((r) => r.id === id);
+  for (const r of candidates) {
+    const sessionId = resumableSession(root, r);
+    if (sessionId) return { busy, candidate: { id: r.id, sessionId, job: r.job, final: r.final } };
+  }
+  return { busy, candidate: null };
 }
