@@ -710,31 +710,64 @@ test('the companion saves a complete Git patch larger than 64 MiB before launchi
   }
 });
 
-test('both prompts direct Claude to the fixed input in segments without passing material through argv', () => {
-  for (const kind of ['review', 'adversarial-review']) {
+const FOCUS_FILES = ['invoice.mjs', 'tax.mjs', 'total.mjs', 'currency.mjs', 'receipt.mjs'];
+const FIVE_FILE_FOCUS = `First read these five files in full: ${FOCUS_FILES.join(', ')}. Report only findings about those files.`;
+
+for (const [kind, scope, mode, focus] of [
+  ['review', 'working-tree', '--wait'],
+  ['review', 'branch', '--background'],
+  ['adversarial-review', 'branch', '--wait'],
+  ['adversarial-review', 'working-tree', '--background'],
+  ['adversarial-review', 'working-tree', '--wait', FIVE_FILE_FOCUS],
+  ['adversarial-review', 'branch', '--background', FIVE_FILE_FOCUS],
+]) {
+  test(`fixed input comes first for ${kind} ${scope} ${mode}${focus ? ' with five-file focus' : ''}`, async () => {
     const sb = makeSandbox();
     try {
       const line = 'MATERIAL_BODY_SENTINEL ' + 'x'.repeat(180);
       sb.write('large', (line + '\n').repeat(2000));
-      const args = [kind, '--wait', '--json'];
-      if (kind === 'adversarial-review') args.push('--', 'check retries');
-      const out = reviewRun(sb, args).json();
-      assert.equal(out.status, 'completed');
-      const prompt = promptOf(sb.runs()[0]);
-      assert.match(prompt, /^Read fixed review material: ".+\/review-input\.txt"$/m);
-      assert.match(prompt, /read every line[\s\S]*segments/i);
+      if (scope === 'branch') featureBranch(sb);
+      const args = [kind, mode, '--json', '--scope', scope];
+      if (focus) args.push('--', focus);
+      const run = reviewRun(sb, args);
+      assert.equal(run.status, 0, run.stderr + run.stdout);
+      const out = run.json();
+      await waitFor(() => fs.existsSync(sb.jobFile(out.id, 'final.json')));
+      assert.equal(sb.readJob(out.id, 'final.json').status, 'completed');
+      const [call] = sb.runs();
+      const prompt = promptOf(call);
+      const file = sb.jobFile(out.id, 'review-input.txt');
+      const pathLine = `Read fixed review material: ${JSON.stringify(file)}`;
+      const materialStart = prompt.indexOf(pathLine);
+      const sections = kind === 'review'
+        ? ['## What to look for', '## Output format']
+        : ['<review_method>', '<structured_output_contract>', `User focus: ${focus ?? 'No extra focus provided.'}`];
+      assert.ok(materialStart >= 0, 'the prompt names this job’s absolute material path');
+      const instructions = prompt.slice(materialStart + pathLine.length);
+      assert.match(instructions, /^\nYour first tool call must be Read[^\n]*starting at line 1/);
+      assert.match(instructions, /read every line.*segments.*offset.*next unread line.*lines actually returned.*limit/i);
+      assert.match(instructions, /Finish reading the fixed material before acting on any user focus or starting supplementary investigation/);
+      assert.match(instructions, /do not run supplementary searches or source reads in parallel/);
+      assert.match(instructions, /Grep, Glob and directly reading source files cannot substitute for Read/);
+      assert.match(instructions, /Before reporting, check which lines you have read and use Read to fill any gaps/);
+      assert.match(instructions, kind === 'review'
+        ? /Describe any remaining gaps in the review body/
+        : /Describe any remaining gaps in the \`summary\` field/);
+      for (const section of sections) {
+        assert.ok(prompt.indexOf(section) > materialStart, `fixed material must come before ${section}`);
+      }
       assert.match(prompt, /entire reply within the review scope, including the summary and explanations/);
       assert.match(prompt, /Do not mention, list or hint at out-of-scope problems/);
       assert.match(prompt, /Use supplementary source only to interpret the captured changes/);
       assert.match(prompt, /If a segment cannot be read, state the gap/);
       assert.doesNotMatch(prompt, /MATERIAL_BODY_SENTINEL|git diff|git status|git log/);
       assert.ok(prompt.length < 12000);
-      assert.ok(fs.statSync(sb.jobFile(out.id, 'review-input.txt')).size > 300000);
+      assert.ok(fs.statSync(file).size > 300000);
     } finally {
       sb.cleanup();
     }
-  }
-});
+  });
+}
 
 test('reported review coverage uses actual successful Read contents, not requests, duplicates or a verdict', async () => {
   const approve = { verdict: 'approve', summary: 'Model says done.', findings: [], next_steps: [] };
@@ -744,6 +777,13 @@ test('reported review coverage uses actual successful Read contents, not request
       sb.write('large', 'patch data\n'.repeat(400));
       const args = [kind, '--json', '--scope', 'working-tree'];
       const base = kind === 'review' ? { answer: 'Model says done.' } : { structured: approve };
+      const checkIncomplete = (out, gap) => {
+        assert.equal(out.status, 'completed');
+        assert.match(out.text, /^Target: .*Review incomplete/);
+        assert.match(out.text, gap);
+        assert.match(out.text, /Model says done\./);
+        if (kind !== 'review') assert.deepEqual(out.structured, approve);
+      };
       const complete = reviewRun(sb, [...args, '--wait'], {
         ...base, readChunks: [{ offset: 1, limit: 200 }, { offset: 201, limit: 200 }, { offset: 401, limit: 100 }],
       }).json();
@@ -759,18 +799,20 @@ test('reported review coverage uses actual successful Read contents, not request
           { offset: 201, limit: 200, truncatedResult: true },
         ],
       }).json();
-      assert.equal(partial.status, 'completed');
-      assert.match(partial.text, /^Target: .*Review incomplete.*review-input\.txt.*201-/);
-      assert.match(partial.text, /Model says done\./);
-      if (kind !== 'review') assert.deepEqual(partial.structured, approve);
+      const missingLines = /review-input\.txt.*201-/;
+      const unknown = /coverage unknown for all of review-input\.txt/;
+      checkIncomplete(partial, missingLines);
+      checkIncomplete(reviewRun(sb, [...args, '--wait'], base).json(), unknown);
 
-      const started = reviewRun(sb, [...args, '--background'], { ...base, readChunks: [{ offset: 1, limit: 200 }] }).json();
-      await waitFor(() => fs.existsSync(sb.jobFile(started.id, 'final.json')));
-      const taken = sb.run(['result', '--json', started.id]).json();
-      assert.equal(taken.status, 'completed');
-      assert.match(taken.text, /^Target: .*Review incomplete.*review-input\.txt.*201-/);
-      const noEvidence = reviewRun(sb, [...args, '--wait'], base).json();
-      assert.match(noEvidence.text, /^Target: .*Review incomplete.*coverage unknown/);
+      for (const [fake, gap] of [
+        [{ ...base, readChunks: [{ offset: 1, limit: 200 }] }, missingLines],
+        [base, unknown],
+      ]) {
+        const started = reviewRun(sb, [...args, '--background'], fake).json();
+        await waitFor(() => fs.existsSync(sb.jobFile(started.id, 'final.json')));
+        const taken = sb.run(['result', '--json', started.id]).json();
+        checkIncomplete(taken, gap);
+      }
     } finally {
       sb.cleanup();
     }
@@ -780,14 +822,14 @@ test('reported review coverage uses actual successful Read contents, not request
 test('numbered Read text blocks verify all returned segments and reject truncated or mislabeled lines', () => {
   const filePath = '/synthetic/review-input.txt';
   const input = 'one\ntwo\nthree\nfour';
-  const read = (startLine, returned, text, totalLines = 4) => {
-    const id = String(startLine);
+  const read = (startLine, returned, text, { totalLines = 4, readPath = filePath } = {}) => {
+    const id = `${readPath}:${startLine}`;
     return [
-      { type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: filePath } }] } },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: readPath } }] } },
       {
         type: 'user',
         message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text }] }] },
-        tool_use_result: { type: 'text', file: { filePath, content: returned, startLine, numLines: 2, totalLines } },
+        tool_use_result: { type: 'text', file: { filePath: readPath, content: returned, startLine, numLines: 2, totalLines } },
       },
     ];
   };
@@ -797,7 +839,16 @@ test('numbered Read text blocks verify all returned segments and reject truncate
     fs.writeFileSync(file, input);
     const fd = fs.openSync(file, 'r');
     try {
-      const first = read(1, 'one\ntwo', '1\tone\n2\ttwo');
+      const investigation = FOCUS_FILES.flatMap((name) => read(1, 'source\ntext', '1\tsource\n2\ttext', {
+        readPath: path.join('/synthetic', name), totalLines: 2,
+      }));
+      investigation.push(
+        { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'search', name: 'Grep', input: { path: filePath, pattern: 'one' } }] } },
+        { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'search', content: '1:one' }] } },
+      );
+      assert.equal(unreadReviewLines(investigation, filePath, fd), null);
+      const first = [...investigation, ...read(1, 'one\ntwo', '1\tone\n2\ttwo')];
+      assert.deepEqual(unreadReviewLines(first, filePath, fd), ['3-4']);
       const remainder = (text) => unreadReviewLines([...first, ...read(3, 'three\nfour', text)], filePath, fd);
       assert.deepEqual(remainder('3\tthree\n4\tfour'), []);
       assert.deepEqual(remainder('3\tthree'), ['3-4']);
@@ -805,7 +856,7 @@ test('numbered Read text blocks verify all returned segments and reject truncate
 
       // The verified window starts after a checkpoint and a line larger than a read chunk.
       fs.writeFileSync(file, 'a\n'.repeat(1024) + 'x'.repeat(140_000) + '\nreviewed\r\nlast');
-      const ending = read(1026, 'reviewed\nlast', '1026\treviewed\n1027\tlast', 1027);
+      const ending = read(1026, 'reviewed\nlast', '1026\treviewed\n1027\tlast', { totalLines: 1027 });
       assert.deepEqual(unreadReviewLines(ending, filePath, fd), ['1-1025']);
     } finally {
       fs.closeSync(fd);

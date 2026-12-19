@@ -6,6 +6,11 @@ You are reviewing local git changes in the current repository. Assume the author
 
 Target: {{TARGET_LABEL}}
 
+## How to review the fixed material
+
+{{REVIEW_INPUT}}
+{{REVIEW_COLLECTION_GUIDANCE}}
+
 ## What to look for
 
 - Correctness bugs: logic errors, off-by-ones, null/undefined handling, race conditions, resource leaks
@@ -25,10 +30,6 @@ Findings ordered by severity (critical, high, medium, low). For each finding:
 
 If you find no issues, say exactly "No issues found." and briefly state what you checked. Do not invent findings to seem thorough. Do not pad the review with style nits unless they hide a real risk.
 
-## How to review the fixed material
-
-{{REVIEW_COLLECTION_GUIDANCE}}
-
-{{REVIEW_INPUT}}
+Describe any remaining gaps in the review body.
 
 Use source context such as direct callers, callees and tests to judge the changes. Work from the captured changes even if supplementary files have changed since capture. If the change is large, mention any limitations in your answer.
